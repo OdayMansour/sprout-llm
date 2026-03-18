@@ -14,11 +14,11 @@ Most chat interfaces are a single linear thread. The moment a response sparks a 
 
 ## Features
 
-- **Fork from any response** — select text, click "Explain this" or ask something custom, and a new thread opens with that passage as context
+- **Fork from any response** — select text in an assistant message to open a popup; choose to ask in the current thread or fork into a new one with a custom or default question
+- **AI-suggested fork points** — Claude proactively underlines passages worth exploring; click any underline to get an "Ask here" or "New thread" popup with a pre-filled question
 - **Tree navigation** — sidebar shows all sessions and their forked threads; breadcrumb bar shows where you are in the hierarchy
-- **Inherited context** — forked threads carry the parent conversation history so Claude always has full context
-- **Streaming responses** — real-time output via the Anthropic SDK
-- **Persistent sessions** — all conversations saved to localStorage
+- **Inherited context** — forked threads carry the full parent conversation history so Claude always has context
+- **Persistent sessions** — all conversations saved to localStorage; installable as a PWA to prevent eviction
 
 ## Stack
 
@@ -35,4 +35,15 @@ npm run dev
 ```
 
 Enter your Anthropic API key in the UI when prompted. The key is stored in localStorage and never sent anywhere except the Anthropic API.
-Add to Homescreen as a Progressive Web App to let your API key persist for longer than 7 days. 
+
+Add to Home Screen as a Progressive Web App to let your API key persist for longer than 7 days.
+
+## How forking works
+
+1. **Manual fork** — select any text in an assistant response. A popup appears with two options:
+   - **✦ Ask here** — sends the question to the current thread
+   - **⑂ New thread** — opens a forked thread with all previous messages as context
+
+2. **AI suggestions** — after each response, Claude suggests 2–3 passages worth exploring (underlined in teal). Clicking one shows the same popup with a pre-filled question.
+
+3. In both cases the question defaults to `Explain: "<selected passage>"`, or you can type a custom question before sending.
