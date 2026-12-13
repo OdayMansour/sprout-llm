@@ -39,6 +39,11 @@ html, body, #root {
   padding: 0;
 }
 
+/* No rubber-band bounce of the whole app frame on mobile */
+html, body {
+  overscroll-behavior: none;
+}
+
 /* Custom scrollbar */
 ::-webkit-scrollbar {
   width: 6px;

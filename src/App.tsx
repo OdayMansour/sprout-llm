@@ -22,6 +22,43 @@ function useIsDesktop() {
   return isDesktop
 }
 
+/**
+ * Keeps the app frame matched to the part of the screen the user can see. When a phone
+ * keyboard opens, iOS Safari (and Android Chrome without interactive-widget support) doesn't
+ * shrink the page — it slides the whole page up, pushing the header off-screen. Sizing the
+ * frame to the visual viewport and pinning it to the visible top means only the chat area
+ * shrinks and the header and sidebar button stay reachable.
+ */
+function useVisualViewportFrame() {
+  useEffect(() => {
+    const vv = window.visualViewport
+    if (!vv) return
+    const root = document.documentElement.style
+    let frame = 0
+    const update = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        // Pinch-zoomed: let the browser pan the page normally
+        if (vv.scale > 1.01) {
+          root.removeProperty('--app-height')
+          root.removeProperty('--app-top')
+          return
+        }
+        root.setProperty('--app-height', `${Math.round(vv.height)}px`)
+        root.setProperty('--app-top', `${Math.round(vv.offsetTop)}px`)
+      })
+    }
+    update()
+    vv.addEventListener('resize', update)
+    vv.addEventListener('scroll', update)
+    return () => {
+      cancelAnimationFrame(frame)
+      vv.removeEventListener('resize', update)
+      vv.removeEventListener('scroll', update)
+    }
+  }, [])
+}
+
 function AppContent() {
   const [apiKey, setApiKey] = useState<string>(() => localStorage.getItem('anthropic-api-key') ?? '')
   const isDesktop = useIsDesktop()
@@ -32,6 +69,7 @@ function AppContent() {
   const [undo, setUndo] = useState<DeletedSnapshot | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const { newSession, restore } = useConversation()
+  useVisualViewportFrame()
 
   const sidebarVisible = isDesktop ? !collapsed : drawerOpen
 
@@ -40,6 +78,8 @@ function AppContent() {
       setCollapsed(false)
       localStorage.setItem(COLLAPSED_KEY, '0')
     } else {
+      // Close the keyboard first, so the drawer gets the full screen height
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
       setDrawerOpen(true)
     }
   }, [])
@@ -104,13 +144,16 @@ function AppContent() {
   }
 
   return (
-    <div className="flex h-dvh bg-gray-950 text-gray-100 overflow-hidden">
+    <div
+      className="fixed inset-x-0 flex bg-gray-950 text-gray-100 overflow-hidden"
+      style={{ top: 'var(--app-top, 0px)', height: 'var(--app-height, 100dvh)' }}
+    >
       {/* Mobile backdrop */}
       {!isDesktop && (
         <div
           onClick={() => setDrawerOpen(false)}
           aria-hidden="true"
-          className={`fixed inset-0 z-30 bg-black/30 transition-opacity duration-200 ${
+          className={`absolute inset-0 z-30 bg-black/30 transition-opacity duration-200 ${
             drawerOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         />
@@ -121,7 +164,7 @@ function AppContent() {
         className={
           isDesktop
             ? `flex-shrink-0 overflow-hidden transition-[width] duration-200 ease-out ${collapsed ? 'w-0' : 'w-72'}`
-            : `fixed inset-y-0 left-0 z-40 w-[85vw] max-w-80 shadow-2xl transition-transform duration-200 ease-out ${
+            : `absolute inset-y-0 left-0 z-40 w-[85vw] max-w-80 shadow-2xl transition-transform duration-200 ease-out ${
                 drawerOpen ? 'translate-x-0' : '-translate-x-full'
               }`
         }
@@ -152,7 +195,7 @@ function AppContent() {
       {undo && (
         <div
           role="status"
-          className="fixed z-50 left-1/2 -translate-x-1/2 bottom-24 flex items-center gap-3 pl-4 pr-1.5 py-1.5 rounded-full bg-gray-100 text-gray-950 text-sm shadow-xl"
+          className="absolute z-50 left-1/2 -translate-x-1/2 bottom-24 flex items-center gap-3 pl-4 pr-1.5 py-1.5 rounded-full bg-gray-100 text-gray-950 text-sm shadow-xl"
         >
           {undo.label}
           <button

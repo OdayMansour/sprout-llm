@@ -363,7 +363,7 @@ export function ChatContainer({ apiKey }: Props) {
     <div className="flex flex-col h-full relative">
       {/* Messages */}
       <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-4">
-        <div className="max-w-2xl mx-auto w-full">
+        <div className="max-w-2xl mx-auto w-full min-h-full flex flex-col">
         {isEmpty ? (
           <EmptyState
             isForked={isForkedThread}
@@ -518,7 +518,7 @@ export function ChatContainer({ apiKey }: Props) {
             </button>
           )}
         </div>
-        <p className="mt-1.5 px-1 text-center text-[11px] text-gray-500">
+        <p className={`mt-1.5 px-1 text-center text-[11px] text-gray-500 ${isEmpty ? 'hidden' : ''}`}>
           Highlight text in a reply to ask about it or branch off
           <span className="hidden md:inline"> · Shift+Enter for a new line</span>
         </p>
@@ -566,7 +566,7 @@ function EmptyState({
 }) {
   if (isForked) {
     return (
-      <div className="flex flex-col items-center justify-center h-full min-h-[300px] gap-4 text-center px-8">
+      <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center px-8">
         <h3 className="text-sm font-medium text-gray-300">Forked thread</h3>
         <p className="text-xs text-gray-500 max-w-xs">
           This is a fork — your question has been sent. Continue exploring this
@@ -576,40 +576,48 @@ function EmptyState({
     )
   }
 
+  // Phones: one compact row of three, with the chosen style's description underneath, so the
+  // picker still fits above the keyboard. Wider screens: three cards with descriptions.
   return (
-    <div className="flex flex-col items-center justify-center h-full min-h-[360px] gap-6 text-center px-4">
+    <div className="flex-1 flex flex-col items-center justify-center gap-5 sm:gap-6 text-center py-2">
       <div>
         <h3 className="text-base font-medium text-gray-300">What kind of conversation?</h3>
-        <p className="mt-1 text-xs text-gray-500 max-w-sm mx-auto">
+        <p className="mt-1 text-xs text-gray-500 max-w-sm mx-auto [@media(max-height:560px)]:hidden">
           Pick a response style, then ask anything. Highlight any part of a reply to branch off
           and explore it — like a Wikipedia rabbit hole.
         </p>
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full max-w-xl" role="radiogroup" aria-label="Response style">
-        {MODE_ORDER.map((id) => {
-          const m = MODES[id]
-          const selected = id === mode
-          return (
-            <button
-              key={id}
-              role="radio"
-              aria-checked={selected}
-              onClick={() => onSelectMode(id)}
-              className={`text-left rounded-xl border px-3.5 py-3 transition-colors ${
-                selected
-                  ? 'border-amber-600 bg-amber-500/10'
-                  : 'border-gray-700 hover:border-gray-500 hover:bg-gray-900'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <span className={`text-sm font-semibold ${selected ? 'text-amber-800' : 'text-gray-300'}`}>
+      <div className="w-full max-w-xl">
+        <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Response style">
+          {MODE_ORDER.map((id) => {
+            const m = MODES[id]
+            const selected = id === mode
+            return (
+              <button
+                key={id}
+                role="radio"
+                aria-checked={selected}
+                aria-description={m.tagline}
+                onClick={() => onSelectMode(id)}
+                className={`rounded-xl border px-2 py-2.5 text-center sm:text-left sm:px-3.5 sm:py-3 transition-colors ${
+                  selected
+                    ? 'border-amber-600 bg-amber-500/10'
+                    : 'border-gray-700 hover:border-gray-500 hover:bg-gray-900'
+                }`}
+              >
+                <span
+                  className={`block text-sm font-semibold leading-tight ${selected ? 'text-amber-800' : 'text-gray-300'}`}
+                >
                   {m.label}
                 </span>
-              </div>
-              <p className="mt-1 text-xs text-gray-500 leading-snug">{m.tagline}</p>
-            </button>
-          )
-        })}
+                <span className="hidden sm:block mt-1 text-xs text-gray-500 leading-snug">{m.tagline}</span>
+              </button>
+            )
+          })}
+        </div>
+        <p className="sm:hidden mt-2.5 text-xs text-gray-500" aria-hidden="true">
+          {MODES[mode].tagline}
+        </p>
       </div>
     </div>
   )
