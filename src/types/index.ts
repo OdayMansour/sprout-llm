@@ -64,6 +64,13 @@ export interface Message {
   streaming?: boolean
   // Token usage recorded when this message finished streaming (assistant messages only)
   tokenUsage?: TokenUsage
+  // Summary of the model's reasoning before this reply (Deep discussion), and how long it took
+  thinking?: ThinkingSummary
+}
+
+export interface ThinkingSummary {
+  summary: string
+  ms: number
 }
 
 export interface Thread {

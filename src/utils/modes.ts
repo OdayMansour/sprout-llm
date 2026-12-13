@@ -12,6 +12,8 @@ export interface ModeConfig {
   maxTokens: number
   // Server-side refusal fallback is available on Sonnet 5.5, not on Haiku 5.5
   refusalFallback: boolean
+  // Stream a short summary of the model's reasoning to show while it thinks (no extra cost)
+  thinkingSummary: boolean
   system: string
 }
 
@@ -31,6 +33,7 @@ export const MODES: Record<ResponseMode, ModeConfig> = {
     effort: 'low',
     maxTokens: 8000,
     refusalFallback: false,
+    thinkingSummary: false,
     system: `${BASE}
 
 Response style — quick-fire: lead with the answer. Use the fewest words that fully answer the question: usually one to three short paragraphs or a tight list. Leave out background, history and caveats unless the user asks for them; they can branch off for more. Use 1–2 fork-suggest tags.`,
@@ -43,6 +46,7 @@ Response style — quick-fire: lead with the answer. Use the fewest words that f
     effort: 'low',
     maxTokens: 16000,
     refusalFallback: true,
+    thinkingSummary: false,
     system: `${BASE}
 
 Response style — water cooler: talk like a knowledgeable friend explaining something over coffee. Plain language, one good analogy, a few short paragraphs. Introduce a technical term only when it earns its place, and say what it means when you do. Prefer prose to headings and bullet lists. Use 1–3 fork-suggest tags.`,
@@ -55,6 +59,7 @@ Response style — water cooler: talk like a knowledgeable friend explaining som
     effort: 'high',
     maxTokens: 64000,
     refusalFallback: true,
+    thinkingSummary: true,
     system: `${BASE}
 
 Response style — deep discussion: be thorough and rigorous. Build from first principles to the full picture, explain the mechanisms behind each claim, use precise terminology once it has been introduced, and work through an example where it helps. Cover trade-offs, edge cases, and where the evidence is uncertain or experts disagree. If the user's question rests on a misconception, point it out and correct it. Use headings when a reply is long enough to need them. As the conversation goes deeper, raise the level of detail to match. Use 2–4 fork-suggest tags.`,

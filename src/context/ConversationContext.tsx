@@ -1,6 +1,6 @@
 import { createContext, useContext, useReducer, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { v4 as uuid } from 'uuid'
-import type { ConversationState, Session, Thread, Message, ForkMark, ForkSuggestion, TokenUsage, ResponseMode, DeletedSnapshot } from '../types'
+import type { ConversationState, Session, Thread, Message, ForkMark, ForkSuggestion, TokenUsage, ResponseMode, DeletedSnapshot, ThinkingSummary } from '../types'
 import { loadState, saveDiff, requestPersistence } from '../utils/db'
 import { lastUsedMode } from '../utils/modes'
 
@@ -70,6 +70,7 @@ type Action =
       tokenUsage?: TokenUsage
       cleanContent?: string
       suggestions?: ForkSuggestion[]
+      thinking?: ThinkingSummary
     }
   | { type: 'REMOVE_MESSAGE'; threadId: string; messageId: string }
   | {
@@ -159,6 +160,7 @@ function reducer(state: ConversationState, action: Action): ConversationState {
                     ...(action.cleanContent !== undefined ? { content: action.cleanContent } : {}),
                     ...(action.suggestions !== undefined ? { suggestions: action.suggestions } : {}),
                     ...(action.tokenUsage ? { tokenUsage: action.tokenUsage } : {}),
+                    ...(action.thinking ? { thinking: action.thinking } : {}),
                   }
                 : m,
             ),
@@ -359,7 +361,7 @@ interface ConversationContextValue {
   addUserMessage: (threadId: string, content: string, passage?: string) => Message
   addAssistantMessage: (threadId: string) => Message
   appendStream: (threadId: string, messageId: string, chunk: string) => void
-  finishStream: (threadId: string, messageId: string, tokenUsage?: TokenUsage, cleanContent?: string, suggestions?: ForkSuggestion[]) => void
+  finishStream: (threadId: string, messageId: string, tokenUsage?: TokenUsage, cleanContent?: string, suggestions?: ForkSuggestion[], thinking?: ThinkingSummary) => void
   removeMessage: (threadId: string, messageId: string) => void
   createFork: (
     parentThreadId: string,
@@ -504,8 +506,15 @@ function LoadedConversationProvider({
   )
 
   const finishStream = useCallback(
-    (threadId: string, messageId: string, tokenUsage?: TokenUsage, cleanContent?: string, suggestions?: ForkSuggestion[]) => {
-      dispatch({ type: 'FINISH_STREAM', threadId, messageId, tokenUsage, cleanContent, suggestions })
+    (
+      threadId: string,
+      messageId: string,
+      tokenUsage?: TokenUsage,
+      cleanContent?: string,
+      suggestions?: ForkSuggestion[],
+      thinking?: ThinkingSummary,
+    ) => {
+      dispatch({ type: 'FINISH_STREAM', threadId, messageId, tokenUsage, cleanContent, suggestions, thinking })
     },
     [],
   )

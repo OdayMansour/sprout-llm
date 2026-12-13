@@ -2,7 +2,8 @@ import { useRef, useEffect, useMemo, useState, type MouseEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
-import type { Message, ForkMark, ForkSuggestion, Thread } from '../types'
+import type { Message, ForkMark, ForkSuggestion, Thread, ThinkingSummary } from '../types'
+import { ChevronRightIcon } from './icons'
 import type { StreamStatus } from '../utils/api'
 import { useConversation } from '../context/ConversationContext'
 
@@ -375,16 +376,24 @@ export function MessageBubble({ message, forkContext, pendingSelection, streamSt
     )
   }
 
+  // Deep discussion's reasoning summary: live while thinking, then a "Thought for Ns" toggle
+  const live = message.streaming ? streamStatus : null
+  const liveThinking = live?.phase === 'thinking' && !!live.thought
+  const thought: ThinkingSummary | null =
+    message.thinking ?? (live?.thought && !liveThinking ? { summary: live.thought, ms: live.thoughtMs ?? 0 } : null)
+
   return (
     <div className="flex justify-start mb-5">
       <div className="w-full">
+        {thought && <ThoughtDisclosure thought={thought} />}
+        {liveThinking && live && <LiveThought status={live} />}
         <div
           ref={containerRef}
           onMouseUp={handleMouseUp}
           className="text-base leading-relaxed text-gray-100 font-serif select-text cursor-text selection:bg-amber-400/40 selection:text-gray-900"
         >
           {body}
-          {message.streaming && (
+          {message.streaming && !liveThinking && (
             <StreamIndicator status={streamStatus ?? { phase: 'writing', since: 0 }} hasText={message.content.length > 0} />
           )}
         </div>
@@ -609,4 +618,58 @@ function Elapsed({ since }: { since: number }) {
   const seconds = Math.floor((now - since) / 1000)
   if (seconds < 3) return null
   return <span className="text-xs text-gray-500 tabular-nums">{seconds}s</span>
+}
+
+/** Last paragraph of a streaming reasoning summary, without markdown emphasis. */
+function latestParagraph(summary: string) {
+  const paragraphs = summary.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)
+  return (paragraphs[paragraphs.length - 1] ?? '').replace(/\*\*|__/g, '')
+}
+
+/** While Deep discussion reasons: the status line plus the newest part of its reasoning summary. */
+function LiveThought({ status }: { status: StreamStatus }) {
+  return (
+    <div className="py-1 font-sans" role="status">
+      <div className="flex items-center gap-2 text-sm">
+        <span className="thinking-pulse" aria-hidden="true" />
+        <span className="text-shimmer font-medium">Thinking</span>
+        <Elapsed since={status.since} />
+      </div>
+      <p className="mt-1.5 ml-[1.1rem] text-sm text-gray-500 leading-snug line-clamp-3">
+        {latestParagraph(status.thought ?? '')}
+      </p>
+    </div>
+  )
+}
+
+const thoughtComponents = {
+  p: ({ children }: { children?: React.ReactNode }) => <p className="mb-2 last:mb-0">{children}</p>,
+  strong: ({ children }: { children?: React.ReactNode }) => (
+    <strong className="font-medium text-gray-400">{children}</strong>
+  ),
+}
+
+/** After the reply has started: the full reasoning summary, folded away by default. */
+function ThoughtDisclosure({ thought }: { thought: ThinkingSummary }) {
+  const [open, setOpen] = useState(false)
+  const seconds = Math.round(thought.ms / 1000)
+  return (
+    <div className="mb-3 font-sans">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex items-center gap-1 text-sm text-gray-500 hover:text-gray-300 transition-colors"
+      >
+        {seconds > 0 ? `Thought for ${seconds}s` : 'How Claude reasoned'}
+        <ChevronRightIcon className={`transition-transform ${open ? 'rotate-90' : ''}`} />
+      </button>
+      {open && (
+        <div className="mt-2 pl-3 border-l-2 border-gray-800 text-sm text-gray-500 leading-relaxed">
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={thoughtComponents}>
+            {thought.summary}
+          </ReactMarkdown>
+        </div>
+      )}
+    </div>
+  )
 }

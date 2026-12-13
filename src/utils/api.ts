@@ -68,10 +68,15 @@ export type StreamPhase = 'sending' | 'thinking' | 'writing'
 export interface StreamStatus {
   phase: StreamPhase
   since: number
+  /** Reasoning summary streamed so far (modes with thinkingSummary only) */
+  thought?: string
+  /** How long the model reasoned, once it has moved on to writing */
+  thoughtMs?: number
 }
 
 export interface StreamCallbacks {
   onPhase?: (phase: StreamPhase) => void
+  onThinking?: (text: string) => void
   onChunk: (text: string) => void
   onDone: (result: StreamResult) => void
   onError: (err: Error) => void
@@ -126,6 +131,9 @@ export async function streamChat(
         system: mode.system,
         messages: apiMessages,
         output_config: { effort: mode.effort },
+        // Summaries come back as thinking text; replies sent back to the API carry only their
+        // text, so this doesn't change what gets cached
+        ...(mode.thinkingSummary ? { thinking: { type: 'adaptive' as const, display: 'summarized' as const } } : {}),
         cache_control: CACHE,
         // If Sonnet 5.5's safety classifiers decline, the API re-runs the request on a fallback model
         ...(mode.refusalFallback
@@ -150,6 +158,8 @@ export async function streamChat(
         latestOutput = event.usage.output_tokens
       } else if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
         callbacks.onChunk(event.delta.text)
+      } else if (event.type === 'content_block_delta' && event.delta.type === 'thinking_delta' && event.delta.thinking) {
+        callbacks.onThinking?.(event.delta.thinking)
       }
     }
 

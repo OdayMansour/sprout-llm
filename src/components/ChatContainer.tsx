@@ -168,15 +168,39 @@ export function ChatContainer({ apiKey }: Props) {
       const reveal = new BlockReveal((piece) => appendStream(threadId, assistantMsgId, piece))
       revealRef.current = reveal
 
+      // Reasoning summary (Deep discussion): collected here, shown at most every 150 ms
+      let thought = ''
+      let thinkingStartedAt = 0
+      let thoughtMs = 0
+      let thoughtTimer: ReturnType<typeof setTimeout> | null = null
+      const showThought = () => {
+        thoughtTimer = null
+        setStreamStatus((prev) => (prev ? { ...prev, thought } : prev))
+      }
+
       await streamChat(apiKey, mode, messagesForApi, {
-        onPhase: (phase) =>
-          setStreamStatus((prev) => (prev?.phase === phase ? prev : { phase, since: Date.now() })),
+        onPhase: (phase) => {
+          const now = Date.now()
+          if (phase === 'thinking' && !thinkingStartedAt) thinkingStartedAt = now
+          if (phase === 'writing' && thinkingStartedAt) thoughtMs = now - thinkingStartedAt
+          setStreamStatus((prev) =>
+            prev?.phase === phase ? prev : { phase, since: now, thought: thought || undefined, thoughtMs: thoughtMs || undefined },
+          )
+        },
+        onThinking: (text) => {
+          thought += text
+          if (!thoughtTimer) thoughtTimer = setTimeout(showThought, 150)
+        },
         onChunk: (chunk) => reveal.push(chunk),
         onDone: (result) => {
           reveal.stop()
+          if (thoughtTimer) clearTimeout(thoughtTimer)
           setStreamStatus(null)
           const { content: cleanContent, suggestions } = parseSuggestions(reveal.full)
-          finishStream(threadId, assistantMsgId, result.usage ?? undefined, cleanContent, suggestions)
+          const thinking = thought.trim()
+            ? { summary: thought.trim(), ms: thoughtMs || (thinkingStartedAt ? Date.now() - thinkingStartedAt : 0) }
+            : undefined
+          finishStream(threadId, assistantMsgId, result.usage ?? undefined, cleanContent, suggestions, thinking)
           setIsStreaming(false)
           abortControllerRef.current = null
 
@@ -225,6 +249,7 @@ export function ChatContainer({ apiKey }: Props) {
         },
         onError: (err) => {
           reveal.flush()
+          if (thoughtTimer) clearTimeout(thoughtTimer)
           setStreamStatus(null)
           finishStream(threadId, assistantMsgId)
           setIsStreaming(false)
