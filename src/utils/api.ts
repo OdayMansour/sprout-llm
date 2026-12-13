@@ -63,7 +63,15 @@ export interface StreamResult {
   aborted: boolean
 }
 
+/** What the model is doing right now, for the status shown before and while text arrives. */
+export type StreamPhase = 'sending' | 'thinking' | 'writing'
+export interface StreamStatus {
+  phase: StreamPhase
+  since: number
+}
+
 export interface StreamCallbacks {
+  onPhase?: (phase: StreamPhase) => void
   onChunk: (text: string) => void
   onDone: (result: StreamResult) => void
   onError: (err: Error) => void
@@ -131,6 +139,13 @@ export async function streamChat(
       if (event.type === 'message_start') {
         model = event.message.model
         started = event.message.usage
+      } else if (event.type === 'content_block_start') {
+        // Thinking blocks arrive with their text omitted, but their start tells us the model is reasoning
+        if (event.content_block.type === 'thinking' || event.content_block.type === 'redacted_thinking') {
+          callbacks.onPhase?.('thinking')
+        } else if (event.content_block.type === 'text') {
+          callbacks.onPhase?.('writing')
+        }
       } else if (event.type === 'message_delta') {
         latestOutput = event.usage.output_tokens
       } else if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {

@@ -65,3 +65,51 @@ html, body {
   background: rgba(180, 120, 20, 0.25);
   color: inherit;
 }
+
+/* Streaming status (MessageBubble StreamIndicator) */
+@keyframes shimmer {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+.text-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--color-gray-500) 35%,
+    var(--color-gray-100) 50%,
+    var(--color-gray-500) 65%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 1.8s linear infinite;
+}
+
+@keyframes thinking-pulse {
+  0%, 100% { transform: scale(0.7); opacity: 0.5; }
+  50% { transform: scale(1); opacity: 1; }
+}
+.thinking-pulse {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 9999px;
+  background: var(--color-amber-600);
+  animation: thinking-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes typing-dot {
+  0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+.typing-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--color-gray-500);
+  animation: typing-dot 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .text-shimmer { animation: none; color: var(--color-gray-500); background: none; }
+  .thinking-pulse, .typing-dot { animation: none; }
+}

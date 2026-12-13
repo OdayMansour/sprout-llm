@@ -1,8 +1,9 @@
-import { useRef, useEffect, type MouseEvent } from 'react'
+import { useRef, useEffect, useMemo, useState, type MouseEvent } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeRaw from 'rehype-raw'
-import type { Message, ForkMark, ForkSuggestion } from '../types'
+import type { Message, ForkMark, ForkSuggestion, Thread } from '../types'
+import type { StreamStatus } from '../utils/api'
 import { useConversation } from '../context/ConversationContext'
 
 interface Props {
@@ -20,6 +21,8 @@ interface Props {
     anchorY: number,
     messageId: string,
   ) => void
+  /** Set while this reply is streaming: what the model is doing right now */
+  streamStatus?: StreamStatus | null
   /** Called when the user clicks an AI-suggested fork point — shows the suggestion popup */
   onSuggestionSelect?: (
     selectedText: string,
@@ -233,8 +236,23 @@ function snapToMarkdownBoundaries(raw: string, start: number, end: number): [num
   return [s, e]
 }
 
-export function MessageBubble({ message, forkContext, pendingSelection, onTextSelect, onSuggestionSelect }: Props) {
+export function MessageBubble({ message, forkContext, pendingSelection, streamStatus, onTextSelect, onSuggestionSelect }: Props) {
   const { setActiveThread, state } = useConversation()
+  // Markdown is parsed only when this message's own text or fork marks change — not on every
+  // state update elsewhere (such as another reply streaming in). The components read the
+  // latest threads and click handler through refs so they can stay the same between renders.
+  const threadsRef = useRef(state.threads)
+  threadsRef.current = state.threads
+  const suggestionClickRef = useRef<(id: string) => void>(() => {})
+  const components = useMemo(
+    () =>
+      markdownComponents(
+        setActiveThread,
+        (id) => threadsRef.current[id],
+        (id) => suggestionClickRef.current(id),
+      ),
+    [setActiveThread],
+  )
   const containerRef = useRef<HTMLDivElement>(null)
   const lastMouseUpRef = useRef(0)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -301,21 +319,6 @@ export function MessageBubble({ message, forkContext, pendingSelection, onTextSe
     processSelection()
   }
 
-  if (isUser) {
-    return (
-      <div className="flex justify-end mb-5">
-        <div className="bg-stone-800 text-stone-100 rounded-2xl rounded-tr-sm px-4 py-3 max-w-[75%] text-base leading-relaxed">
-          {forkContext && (
-            <div className="mb-2 pl-3 border-l-2 border-stone-500/60 text-stone-400 text-xs italic line-clamp-3">
-              {forkContext.length > 200 ? forkContext.slice(0, 200) + '…' : forkContext}
-            </div>
-          )}
-          <div className="whitespace-pre-wrap">{message.content}</div>
-        </div>
-      </div>
-    )
-  }
-
   // Suggestions that haven't been forked yet, and aren't currently the pending selection
   // (suppress overlapping suggestions to prevent double-injected/broken HTML)
   const activeSuggestions = (message.suggestions ?? []).filter(
@@ -324,6 +327,7 @@ export function MessageBubble({ message, forkContext, pendingSelection, onTextSe
       !(pendingSelection && pendingSelection.startOffset === s.startOffset && pendingSelection.endOffset === s.endOffset),
   )
 
+  suggestionClickRef.current = handleSuggestionClick
   function handleSuggestionClick(suggestionId: string) {
     const suggestion = (message.suggestions ?? []).find((s) => s.id === suggestionId)
     if (!suggestion || !onSuggestionSelect) return
@@ -339,7 +343,37 @@ export function MessageBubble({ message, forkContext, pendingSelection, onTextSe
     )
   }
 
-  const processedContent = injectHighlights(message.content, message.forks, activeSuggestions, pendingSelection)
+  const processedContent = isUser
+    ? ''
+    : injectHighlights(message.content, message.forks, activeSuggestions, pendingSelection)
+  // Fork marks show how many questions each fork has; re-render when those counts change
+  const forkKey = message.forks
+    .map((f) => `${f.threadId}:${state.threads[f.threadId]?.messages.length ?? 0}`)
+    .join(',')
+  const body = useMemo(
+    () => (
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={components}>
+        {processedContent}
+      </ReactMarkdown>
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [processedContent, components, forkKey],
+  )
+
+  if (isUser) {
+    return (
+      <div className="flex justify-end mb-5">
+        <div className="bg-stone-800 text-stone-100 rounded-2xl rounded-tr-sm px-4 py-3 max-w-[75%] text-base leading-relaxed">
+          {forkContext && (
+            <div className="mb-2 pl-3 border-l-2 border-stone-500/60 text-stone-400 text-xs italic line-clamp-3">
+              {forkContext.length > 200 ? forkContext.slice(0, 200) + '…' : forkContext}
+            </div>
+          )}
+          <div className="whitespace-pre-wrap">{message.content}</div>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="flex justify-start mb-5">
@@ -349,15 +383,9 @@ export function MessageBubble({ message, forkContext, pendingSelection, onTextSe
           onMouseUp={handleMouseUp}
           className="text-base leading-relaxed text-gray-100 font-serif select-text cursor-text selection:bg-amber-400/40 selection:text-gray-900"
         >
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
-            rehypePlugins={[rehypeRaw]}
-            components={markdownComponents(setActiveThread, state.threads, handleSuggestionClick)}
-          >
-            {processedContent}
-          </ReactMarkdown>
+          {body}
           {message.streaming && (
-            <span className="inline-block w-1.5 h-[1em] ml-0.5 bg-gray-400 animate-pulse rounded-sm align-text-bottom" />
+            <StreamIndicator status={streamStatus ?? { phase: 'writing', since: 0 }} hasText={message.content.length > 0} />
           )}
         </div>
       </div>
@@ -368,7 +396,7 @@ export function MessageBubble({ message, forkContext, pendingSelection, onTextSe
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function markdownComponents(
   setActiveThread: (id: string) => void,
-  threads: Record<string, import('../types').Thread>,
+  getThread: (id: string) => Thread | undefined,
   onSuggestionClick: (suggestionId: string) => void,
 ) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -400,7 +428,7 @@ function markdownComponents(
     // Custom fork-mark element injected before parsing
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     'fork-mark': ({ children, 'data-thread-id': threadId, 'data-fork-id': _forkId }: any) => {
-      const forkedThread = threadId ? threads[threadId] : undefined
+      const forkedThread = threadId ? getThread(threadId) : undefined
       const msgCount = forkedThread?.messages.filter((m) => m.role === 'user').length ?? 0
       return (
         <span className="group relative inline">
@@ -544,4 +572,41 @@ function SparkleIcon() {
       <path d="M7.657 6.247c.11-.33.576-.33.686 0l.645 1.937a2.89 2.89 0 0 0 1.829 1.828l1.936.645c.33.11.33.576 0 .686l-1.937.645a2.89 2.89 0 0 0-1.828 1.829l-.645 1.936a.361.361 0 0 1-.686 0l-.645-1.937a2.89 2.89 0 0 0-1.828-1.828l-1.937-.645a.361.361 0 0 1 0-.686l1.937-.645a2.89 2.89 0 0 0 1.828-1.828l.645-1.937zM3.794 1.148a.217.217 0 0 1 .412 0l.387 1.162c.173.518.579.924 1.097 1.097l1.162.387a.217.217 0 0 1 0 .412l-1.162.387A1.734 1.734 0 0 0 4.593 5.69l-.387 1.162a.217.217 0 0 1-.412 0L3.407 5.69A1.734 1.734 0 0 0 2.31 4.593l-1.162-.387a.217.217 0 0 1 0-.412l1.162-.387A1.734 1.734 0 0 0 3.407 2.31l.387-1.162zM10.863.099a.145.145 0 0 1 .274 0l.258.774c.115.346.386.617.732.732l.774.258a.145.145 0 0 1 0 .274l-.774.258a1.156 1.156 0 0 0-.732.732l-.258.774a.145.145 0 0 1-.274 0l-.258-.774a1.156 1.156 0 0 0-.732-.732L9.1 2.137a.145.145 0 0 1 0-.274l.774-.258c.346-.115.617-.386.732-.732L10.863.1z" />
     </svg>
   )
+}
+
+const PHASE_LABEL = { sending: 'Sending', thinking: 'Thinking', writing: 'Writing' } as const
+
+/**
+ * Before any text: what the model is doing, with a timer once it takes a while.
+ * After text has started: three dots under it, meaning more is on the way.
+ */
+function StreamIndicator({ status, hasText }: { status: StreamStatus; hasText: boolean }) {
+  if (hasText && status.phase === 'writing') {
+    return (
+      <div className="flex gap-1 pt-1 pb-2" role="status" aria-label="Claude is still writing">
+        <span className="typing-dot" />
+        <span className="typing-dot [animation-delay:150ms]" />
+        <span className="typing-dot [animation-delay:300ms]" />
+      </div>
+    )
+  }
+  return (
+    <div className="flex items-center gap-2 py-1 font-sans text-sm" role="status">
+      <span className="thinking-pulse" aria-hidden="true" />
+      <span className="text-shimmer font-medium">{PHASE_LABEL[status.phase]}</span>
+      {status.since > 0 && <Elapsed since={status.since} />}
+    </div>
+  )
+}
+
+/** Seconds since `since`, shown after the first few so quick replies don't flash a counter. */
+function Elapsed({ since }: { since: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const seconds = Math.floor((now - since) / 1000)
+  if (seconds < 3) return null
+  return <span className="text-xs text-gray-500 tabular-nums">{seconds}s</span>
 }

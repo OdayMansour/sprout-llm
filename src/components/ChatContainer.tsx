@@ -11,8 +11,9 @@ import { useConversation } from '../context/ConversationContext'
 import { MessageBubble } from './MessageBubble'
 import { ForkPopup } from './ForkPopup'
 import { SuggestionPopup } from './SuggestionPopup'
-import { ChevronLeftIcon, ForkIcon } from './icons'
-import { streamChat, generateTitle } from '../utils/api'
+import { ArrowDownIcon, ChevronLeftIcon, ForkIcon } from './icons'
+import { streamChat, generateTitle, type StreamStatus } from '../utils/api'
+import { BlockReveal } from '../utils/reveal'
 import { parseSuggestions } from '../utils/suggestions'
 import { recordUsage } from '../utils/db'
 import { MODES, MODE_ORDER, sessionMode, rememberMode, type ModeConfig } from '../utils/modes'
@@ -88,23 +89,51 @@ export function ChatContainer({ apiKey }: Props) {
   const [pendingSuggestion, setPendingSuggestion] = useState<PendingSuggestion | null>(null)
   const [showInherited, setShowInherited] = useState(false)
 
-  const messagesEndRef = useRef<HTMLDivElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const abortControllerRef = useRef<AbortController | null>(null)
-  const accumulatedContentRef = useRef('')
+  const revealRef = useRef<BlockReveal | null>(null)
+  // What the in-flight reply is doing, shown in its bubble until text arrives
+  const [streamStatus, setStreamStatus] = useState<StreamStatus | null>(null)
 
-  // Scroll to bottom on new messages
+  // Follow the reply as it grows, but only while the reader is at the bottom: scrolling up
+  // to reread stops following, and scrolling back down (or sending) resumes it.
+  const followRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
+  const [following, setFollowing] = useState(true)
+  const setFollow = useCallback((value: boolean) => {
+    followRef.current = value
+    setFollowing(value)
+  }, [])
+
+  const handleScroll = useCallback(() => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+    // Programmatic follow-scrolls only ever move down, so moving up means the reader did it
+    if (nearBottom) {
+      if (!followRef.current) setFollow(true)
+    } else if (el.scrollTop < lastScrollTopRef.current - 2 && followRef.current) {
+      setFollow(false)
+    }
+    lastScrollTopRef.current = el.scrollTop
+  }, [setFollow])
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior) => {
+    const el = scrollContainerRef.current
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior })
+  }, [])
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [activeThread.messages])
+    if (followRef.current) scrollToBottom('smooth')
+  }, [activeThread.messages, streamStatus?.phase, scrollToBottom])
 
-  // Jump to bottom synchronously when switching threads (before paint,
-  // so the smooth-scroll effect below sees the element already in view)
+  // Jump to bottom synchronously when switching threads (before paint)
   useLayoutEffect(() => {
     const el = scrollContainerRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [state.activeThreadId])
+    setFollow(true)
+  }, [state.activeThreadId, setFollow])
 
   // Clear transient state when thread changes
   useEffect(() => {
@@ -132,16 +161,21 @@ export function ChatContainer({ apiKey }: Props) {
 
       const controller = new AbortController()
       abortControllerRef.current = controller
-      accumulatedContentRef.current = ''
       const startedAt = Date.now()
+      setStreamStatus({ phase: 'sending', since: startedAt })
+      // Text is released to the screen a line at a time, not per token
+      revealRef.current?.stop()
+      const reveal = new BlockReveal((piece) => appendStream(threadId, assistantMsgId, piece))
+      revealRef.current = reveal
 
       await streamChat(apiKey, mode, messagesForApi, {
-        onChunk: (chunk) => {
-          accumulatedContentRef.current += chunk
-          appendStream(threadId, assistantMsgId, chunk)
-        },
+        onPhase: (phase) =>
+          setStreamStatus((prev) => (prev?.phase === phase ? prev : { phase, since: Date.now() })),
+        onChunk: (chunk) => reveal.push(chunk),
         onDone: (result) => {
-          const { content: cleanContent, suggestions } = parseSuggestions(accumulatedContentRef.current)
+          reveal.stop()
+          setStreamStatus(null)
+          const { content: cleanContent, suggestions } = parseSuggestions(reveal.full)
           finishStream(threadId, assistantMsgId, result.usage ?? undefined, cleanContent, suggestions)
           setIsStreaming(false)
           abortControllerRef.current = null
@@ -190,6 +224,8 @@ export function ChatContainer({ apiKey }: Props) {
           }
         },
         onError: (err) => {
+          reveal.flush()
+          setStreamStatus(null)
           finishStream(threadId, assistantMsgId)
           setIsStreaming(false)
           abortControllerRef.current = null
@@ -205,6 +241,7 @@ export function ChatContainer({ apiKey }: Props) {
     async ({ content, threadId, passage, priorMessages, lineage, sessionId }: SendOptions) => {
       if (!content.trim() || isStreaming) return
 
+      setFollow(true)
       addUserMessage(threadId, content, passage)
       const assistantMsg = addAssistantMessage(threadId)
 
@@ -236,7 +273,7 @@ export function ChatContainer({ apiKey }: Props) {
         assistantMsg.id,
       )
     },
-    [isStreaming, state.threads, state.sessions, state.activeSessionId, addUserMessage, addAssistantMessage, getThreadPath, doStream],
+    [isStreaming, state.threads, state.sessions, state.activeSessionId, addUserMessage, addAssistantMessage, getThreadPath, doStream, setFollow],
   )
 
   const retryLast = useCallback(async () => {
@@ -362,7 +399,8 @@ export function ChatContainer({ apiKey }: Props) {
   return (
     <div className="flex flex-col h-full relative">
       {/* Messages */}
-      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-4">
+      <div className="relative flex-1 min-h-0">
+      <div ref={scrollContainerRef} onScroll={handleScroll} className="h-full overflow-y-auto px-4 py-4">
         <div className="max-w-2xl mx-auto w-full min-h-full flex flex-col">
         {isEmpty ? (
           <EmptyState
@@ -434,6 +472,7 @@ export function ChatContainer({ apiKey }: Props) {
                                 ? activeThread.forkContext ?? undefined
                                 : undefined)
                         }
+                        streamStatus={message.streaming ? streamStatus : null}
                         onTextSelect={handleTextSelect}
                         onSuggestionSelect={handleSuggestionSelect}
                       />
@@ -444,8 +483,20 @@ export function ChatContainer({ apiKey }: Props) {
             </>
           )
         })()}
-        <div ref={messagesEndRef} />
         </div>
+      </div>
+      {!following && !isEmpty && (
+        <button
+          onClick={() => {
+            setFollow(true)
+            scrollToBottom('smooth')
+          }}
+          aria-label="Scroll to latest"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 pl-2.5 pr-3 py-1.5 rounded-full bg-[#fffdf9] border border-gray-700 shadow-md text-xs text-gray-300 hover:text-gray-100 transition-colors"
+        >
+          <ArrowDownIcon /> {isStreaming ? 'Follow reply' : 'Latest'}
+        </button>
+      )}
       </div>
 
       {/* Error */}
