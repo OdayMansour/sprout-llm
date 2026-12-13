@@ -1,116 +1,211 @@
 import Anthropic from '@anthropic-ai/sdk'
-import type { Message } from '../types'
-
-export const MODELS = {
-  haiku: 'claude-haiku-5-5',
-  sonnet: 'claude-sonnet-5-5',
-} as const
-
-export type ModelKey = keyof typeof MODELS
+import type { Message, TokenUsage } from '../types'
+import { HAIKU, type ModeConfig } from './modes'
 
 function getClient(apiKey: string) {
-  return new Anthropic({
-    apiKey,
-    dangerouslyAllowBrowser: true,
-  })
+  // Bring-your-own-key app: the key lives in the user's browser and is sent only to the Anthropic API
+  return new Anthropic({ apiKey, dangerouslyAllowBrowser: true })
+}
+
+// One-hour cache: Sprout's pauses (reading long replies, side trips into forks) often
+// exceed five minutes, and a 5-minute entry that expires costs more than no cache at all.
+// Automatic caching moves the breakpoint to the end of each request, so every turn reads
+// the previous turn's prefix and writes only the new messages.
+const CACHE: Anthropic.CacheControlEphemeral = { type: 'ephemeral', ttl: '1h' }
+
+/**
+ * The text sent to the API for a user turn. A question about a highlighted passage
+ * carries the passage in the turn itself — never in the system prompt — so the
+ * system prompt, and every cached prefix behind it, stays identical across forks.
+ * Must be deterministic: the same message has to produce the same bytes on every
+ * later request, or the cache misses from that point on.
+ */
+export function userTurnText(question: string, passage?: string): string {
+  if (!passage) return question
+  return `<highlighted_passage>\n${passage}\n</highlighted_passage>\n\n${question}`
+}
+
+export function toApiMessages(messages: Message[]): Anthropic.Beta.BetaMessageParam[] {
+  return messages
+    .filter((m) => !m.streaming && m.content.trim())
+    .map((m) => ({
+      role: m.role,
+      content: m.role === 'user' ? userTurnText(m.content, m.passage) : m.content,
+    }))
+}
+
+interface RawUsage {
+  input_tokens?: number | null
+  output_tokens?: number | null
+  cache_read_input_tokens?: number | null
+  cache_creation_input_tokens?: number | null
+  cache_creation?: { ephemeral_5m_input_tokens: number; ephemeral_1h_input_tokens: number } | null
+}
+
+function toTokenUsage(model: string, u: RawUsage): TokenUsage {
+  const written = u.cache_creation_input_tokens ?? 0
+  return {
+    model,
+    inputTokens: u.input_tokens ?? 0,
+    outputTokens: u.output_tokens ?? 0,
+    cacheRead: u.cache_read_input_tokens ?? 0,
+    // Without a TTL breakdown, attribute writes to the TTL this app requests
+    cacheWrite5m: u.cache_creation ? u.cache_creation.ephemeral_5m_input_tokens : 0,
+    cacheWrite1h: u.cache_creation ? u.cache_creation.ephemeral_1h_input_tokens : written,
+  }
+}
+
+export interface StreamResult {
+  usage: TokenUsage | null
+  thinkingTokens?: number
+  stopReason: string | null
+  refusalCategory?: string | null
+  aborted: boolean
 }
 
 export interface StreamCallbacks {
   onChunk: (text: string) => void
-  onDone: (usage?: { inputTokens: number; outputTokens: number }) => void
+  onDone: (result: StreamResult) => void
   onError: (err: Error) => void
 }
 
-export async function generateTitle(apiKey: string, question: string, model: string): Promise<string> {
-  const client = getClient(apiKey)
-  try {
-    const response = await client.messages.create({
-      model,
-      max_tokens: 15,
-      messages: [
-        {
-          role: 'user',
-          content: `Give a 3-5 word topic label for this question. Reply with only the label, no punctuation:\n\n${question}`,
-        },
-      ],
-    })
-    const block = response.content[0]
-    if (block.type === 'text') return block.text.trim()
-  } catch {
-    // silently fall back — title is cosmetic, never crash for it
+export function friendlyError(err: unknown): Error {
+  if (err instanceof Anthropic.AuthenticationError) {
+    return new Error('Your API key was rejected. Use "Change Key" to enter a new one.')
   }
-  return ''
+  if (err instanceof Anthropic.PermissionDeniedError) {
+    return new Error("Your API key doesn't have access to this model.")
+  }
+  if (err instanceof Anthropic.RateLimitError) {
+    return new Error('Rate limited by the Anthropic API. Wait a moment, then retry.')
+  }
+  if (err instanceof Anthropic.APIConnectionError) {
+    return new Error("Couldn't reach the Anthropic API. Check your connection, then retry.")
+  }
+  if (err instanceof Anthropic.APIError && err.status === 529) {
+    return new Error('Claude is overloaded right now. Retry in a moment.')
+  }
+  return err instanceof Error ? err : new Error(String(err))
+}
+
+function isAbort(err: unknown): boolean {
+  return err instanceof Anthropic.APIUserAbortError || (err instanceof Error && err.name === 'AbortError')
 }
 
 export async function streamChat(
   apiKey: string,
+  mode: ModeConfig,
   messages: Message[],
   callbacks: StreamCallbacks,
-  forkContext?: string,
   abortSignal?: AbortSignal,
-  model: string = MODELS.sonnet,
 ) {
-  const client = getClient(apiKey)
-
-  // Convert our messages to Anthropic format, skipping streaming placeholders
-  const apiMessages = messages
-    .filter((m) => !m.streaming && m.content.trim())
-    .map((m) => ({
-      role: m.role as 'user' | 'assistant',
-      content: m.content,
-    }))
-
+  const apiMessages = toApiMessages(messages)
   if (apiMessages.length === 0) {
     callbacks.onError(new Error('No messages to send'))
     return
   }
 
-  const baseSystem =
-    `You are an educational assistant. Your primary goal is to teach and build understanding — not to agree, validate, or debate.
-
-Calibrate complexity to the conversation's depth:
-- First response on a topic: start from first principles, avoid jargon, use plain analogies.
-- As the conversation grows (more exchanges, follow-up questions): gradually introduce more technical detail, precise terminology, and nuance.
-- If the user demonstrates prior knowledge in their phrasing, match their level — don't over-explain what they already know.
-
-Style:
-- Explain the "why", not just the "what".
-- Use concrete examples and analogies before abstract definitions.
-- When a question has a genuinely complex or contested answer, say so and explain the competing views rather than picking a side.
-- Keep responses focused. Don't pad with summaries or unnecessary caveats.
-
-As you write each sentence, place <fork-suggest> tags inline around individual terms or short phrases that a curious reader might want to explore in depth. Put the tags at the moment those words appear — not at the end of the response. Example of correct placement: "When a function calls itself, the <fork-suggest>call stack</fork-suggest> grows with each invocation until it hits the limit." Use 1–3 tags per response, spread naturally through the text. Each tagged passage must be 2–15 words. Never tag code. Never add tags after finishing the response body — only tag text as you write it. Omit tags on short responses (under 60 words).`
-
-  const system = forkContext
-    ? `${baseSystem}\n\nThis conversation was forked. The user selected a specific passage from a previous response and is asking a question about that passage.\n\n<highlighted_passage>\n${forkContext}\n</highlighted_passage>\n\nIMPORTANT: The user's question is specifically about the highlighted passage above — not about the broader conversation topic. Focus your answer on explaining or expanding on the highlighted passage itself. Do not simply continue the previous conversation topic.`
-    : baseSystem
+  // Usage seen so far, so an aborted stream still records what was billed
+  let model = mode.model
+  let started: RawUsage | null = null
+  let latestOutput = 0
 
   try {
-    const stream = client.messages.stream(
-      { model, max_tokens: 4096, messages: apiMessages, system },
+    const stream = getClient(apiKey).beta.messages.stream(
+      {
+        model: mode.model,
+        max_tokens: mode.maxTokens,
+        system: mode.system,
+        messages: apiMessages,
+        output_config: { effort: mode.effort },
+        cache_control: CACHE,
+        // If Sonnet 5.5's safety classifiers decline, the API re-runs the request on a fallback model
+        ...(mode.refusalFallback
+          ? { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' as const }
+          : {}),
+      },
       { signal: abortSignal },
     )
 
     for await (const event of stream) {
-      if (
-        event.type === 'content_block_delta' &&
-        event.delta.type === 'text_delta'
-      ) {
+      if (event.type === 'message_start') {
+        model = event.message.model
+        started = event.message.usage
+      } else if (event.type === 'message_delta') {
+        latestOutput = event.usage.output_tokens
+      } else if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
         callbacks.onChunk(event.delta.text)
       }
     }
 
     const final = await stream.finalMessage()
     callbacks.onDone({
-      inputTokens: final.usage.input_tokens,
-      outputTokens: final.usage.output_tokens,
+      usage: toTokenUsage(final.model, final.usage),
+      thinkingTokens: final.usage.output_tokens_details?.thinking_tokens,
+      stopReason: final.stop_reason,
+      refusalCategory: final.stop_reason === 'refusal' ? (final.stop_details?.category ?? null) : undefined,
+      aborted: false,
     })
   } catch (err) {
-    // Treat user-initiated aborts as a clean stop, not an error
-    if (err instanceof Error && err.name === 'AbortError') {
-      callbacks.onDone()
+    if (isAbort(err)) {
+      // User pressed stop: keep the partial reply; input was billed if the stream had started
+      callbacks.onDone({
+        usage: started ? toTokenUsage(model, { ...started, output_tokens: latestOutput }) : null,
+        stopReason: null,
+        aborted: true,
+      })
       return
     }
-    callbacks.onError(err instanceof Error ? err : new Error(String(err)))
+    callbacks.onError(friendlyError(err))
+  }
+}
+
+/** Fallback label from the question itself: first few words, cut at a word boundary. */
+function titleFromQuestion(question: string): string {
+  const words = question.replace(/\s+/g, ' ').trim().split(' ')
+  let title = ''
+  for (const w of words) {
+    if ((title + ' ' + w).trim().length > 40) break
+    title = (title + ' ' + w).trim()
+  }
+  return title || question.slice(0, 40)
+}
+
+function cleanTitle(raw: string): string {
+  const line = raw.trim().split('\n')[0] ?? ''
+  return line
+    .replace(/^(title|topic|label)\s*:\s*/i, '')
+    .replace(/^["'“”‘’*#\s]+|["'“”‘’*.!?:\s]+$/g, '')
+    .slice(0, 60)
+}
+
+/**
+ * Short topic label for a new conversation. Always on Haiku at low effort: it is
+ * cosmetic, so it should be fast and nearly free whatever mode the chat is in.
+ * Never throws; falls back to the opening words of the question.
+ */
+export async function generateTitle(
+  apiKey: string,
+  question: string,
+): Promise<{ title: string; usage: TokenUsage | null }> {
+  try {
+    const response = await getClient(apiKey).messages.create({
+      model: HAIKU,
+      // Generous: Haiku 5.5 thinks by default, and thinking counts against max_tokens
+      max_tokens: 1024,
+      output_config: { effort: 'low' },
+      messages: [
+        {
+          role: 'user',
+          content: `Write a 2–5 word topic label for a conversation that opens with the question below. Reply with the label only: no quotes, no trailing punctuation.\n\n<question>\n${question}\n</question>`,
+        },
+      ],
+    })
+    const usage = toTokenUsage(response.model, response.usage)
+    const text = response.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text ?? ''
+    const title = cleanTitle(text)
+    return { title: title || titleFromQuestion(question), usage }
+  } catch {
+    return { title: titleFromQuestion(question), usage: null }
   }
 }

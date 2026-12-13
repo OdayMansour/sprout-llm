@@ -1,25 +1,98 @@
-import { useState, useRef } from 'react'
-import { ConversationProvider } from './context/ConversationContext'
+import { useState, useRef, useCallback, useEffect } from 'react'
+import { ConversationProvider, useConversation } from './context/ConversationContext'
 import { ChatContainer } from './components/ChatContainer'
-import { ThreadTree } from './components/ThreadTree'
+import { Sidebar } from './components/Sidebar'
+import { Header } from './components/Header'
 import { ApiKeyInput } from './components/ApiKeyInput'
-import { MODELS, type ModelKey } from './utils/api'
+import { DevPanel } from './components/DevPanel'
+import type { DeletedSnapshot } from './types'
+
+const DESKTOP_QUERY = '(min-width: 768px)'
+const COLLAPSED_KEY = 'sidebar-collapsed'
+const UNDO_MS = 6000
+
+function useIsDesktop() {
+  const [isDesktop, setIsDesktop] = useState(() => window.matchMedia(DESKTOP_QUERY).matches)
+  useEffect(() => {
+    const mq = window.matchMedia(DESKTOP_QUERY)
+    const onChange = () => setIsDesktop(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  return isDesktop
+}
 
 function AppContent() {
-  const [apiKey, setApiKey] = useState<string>(() => {
-    return localStorage.getItem('anthropic-api-key') ?? ''
-  })
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 768)
-  const [confirmingKey, setConfirmingKey] = useState(false)
-  const keyConfirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [modelKey, setModelKey] = useState<ModelKey>(() => {
-    return (localStorage.getItem('model-key') as ModelKey) ?? 'sonnet'
-  })
+  const [apiKey, setApiKey] = useState<string>(() => localStorage.getItem('anthropic-api-key') ?? '')
+  const isDesktop = useIsDesktop()
+  // Desktop: a docked sidebar the user can collapse (remembered). Mobile: a drawer, closed by default.
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSED_KEY) === '1')
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [devOpen, setDevOpen] = useState(false)
+  const [undo, setUndo] = useState<DeletedSnapshot | null>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const { newSession, restore } = useConversation()
 
-  function handleModelChange(key: ModelKey) {
-    localStorage.setItem('model-key', key)
-    setModelKey(key)
-  }
+  const sidebarVisible = isDesktop ? !collapsed : drawerOpen
+
+  const openSidebar = useCallback(() => {
+    if (window.matchMedia(DESKTOP_QUERY).matches) {
+      setCollapsed(false)
+      localStorage.setItem(COLLAPSED_KEY, '0')
+    } else {
+      setDrawerOpen(true)
+    }
+  }, [])
+
+  const closeSidebar = useCallback(() => {
+    if (window.matchMedia(DESKTOP_QUERY).matches) {
+      setCollapsed(true)
+      localStorage.setItem(COLLAPSED_KEY, '1')
+    } else {
+      setDrawerOpen(false)
+    }
+  }, [])
+
+  // After picking a thread on mobile, get the drawer out of the way
+  const handleNavigate = useCallback(() => {
+    if (!window.matchMedia(DESKTOP_QUERY).matches) setDrawerOpen(false)
+  }, [])
+
+  const closeDev = useCallback(() => setDevOpen(false), [])
+
+  // Undo toast for deletes
+  useEffect(() => {
+    if (!undo) return
+    const timer = setTimeout(() => setUndo(null), UNDO_MS)
+    return () => clearTimeout(timer)
+  }, [undo])
+
+  // Keyboard shortcuts: ⌘/Ctrl+K search, ⌘/Ctrl+Shift+O new chat
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (!(e.metaKey || e.ctrlKey)) return
+      const key = e.key.toLowerCase()
+      if (key === 'k' && !e.shiftKey) {
+        e.preventDefault()
+        openSidebar()
+        requestAnimationFrame(() => searchRef.current?.focus())
+      } else if (key === 'o' && e.shiftKey) {
+        e.preventDefault()
+        newSession()
+        handleNavigate()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [openSidebar, newSession, handleNavigate])
+
+  // Escape closes the mobile drawer
+  useEffect(() => {
+    if (!drawerOpen) return
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setDrawerOpen(false)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [drawerOpen])
 
   function handleApiKey(key: string) {
     localStorage.setItem('anthropic-api-key', key)
@@ -31,88 +104,70 @@ function AppContent() {
   }
 
   return (
-    <div className="flex h-screen bg-gray-950 text-gray-100 overflow-hidden">
+    <div className="flex h-dvh bg-gray-950 text-gray-100 overflow-hidden">
       {/* Mobile backdrop */}
-      {sidebarOpen && (
+      {!isDesktop && (
         <div
-          className="fixed inset-0 bg-black/40 z-30 md:hidden"
-          onClick={() => setSidebarOpen(false)}
+          onClick={() => setDrawerOpen(false)}
+          aria-hidden="true"
+          className={`fixed inset-0 z-30 bg-black/30 transition-opacity duration-200 ${
+            drawerOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
         />
       )}
 
-      {/* Sidebar — fixed overlay on mobile, inline panel on desktop */}
-      <div
-        className={[
-          'fixed md:relative inset-y-0 left-0',
-          'flex-shrink-0 overflow-hidden',
-          'transition-all duration-200',
-          'z-40 md:z-auto',
-          sidebarOpen
-            ? 'translate-x-0 w-72 md:w-90'
-            : '-translate-x-full md:translate-x-0 w-72 md:w-0',
-        ].join(' ')}
+      <aside
+        inert={!sidebarVisible}
+        className={
+          isDesktop
+            ? `flex-shrink-0 overflow-hidden transition-[width] duration-200 ease-out ${collapsed ? 'w-0' : 'w-72'}`
+            : `fixed inset-y-0 left-0 z-40 w-[85vw] max-w-80 shadow-2xl transition-transform duration-200 ease-out ${
+                drawerOpen ? 'translate-x-0' : '-translate-x-full'
+              }`
+        }
       >
-        <ThreadTree />
-      </div>
-
-      {/* Main content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Top bar */}
-        <div className="flex items-center gap-2 px-3 py-2 border-b border-gray-700/50 bg-gray-900/50 flex-shrink-0">
-          <button
-            onClick={() => setSidebarOpen((o) => !o)}
-            className="p-1.5 rounded-lg text-gray-500 hover:text-gray-300 hover:bg-gray-800 transition-colors"
-            title="Toggle sidebar"
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
-              <path d="M1 2.75A.75.75 0 0 1 1.75 2h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 2.75Zm0 5A.75.75 0 0 1 1.75 7h12.5a.75.75 0 0 1 0 1.5H1.75A.75.75 0 0 1 1 7.75ZM1.75 12h12.5a.75.75 0 0 1 0 1.5H1.75a.75.75 0 0 1 0-1.5Z" />
-            </svg>
-          </button>
-          <span className="text-sm font-semibold text-gray-300">Sprout</span>
-          <div className="ml-auto flex items-center gap-2">
-            <div className="flex items-center rounded-md border border-gray-700 overflow-hidden text-[11px]">
-              {(['haiku', 'sonnet'] as ModelKey[]).map((key) => (
-                <button
-                  key={key}
-                  onClick={() => handleModelChange(key)}
-                  className={`px-2.5 py-1 transition-colors font-medium ${
-                    modelKey === key
-                      ? 'bg-amber-600 text-white'
-                      : 'text-gray-600 hover:text-gray-400 hover:bg-gray-800/60'
-                  }`}
-                >
-                  {key === 'haiku' ? 'Haiku' : 'Sonnet'}
-                </button>
-              ))}
-            </div>
-            <button
-              onClick={() => {
-                if (confirmingKey) {
-                  if (keyConfirmTimer.current) clearTimeout(keyConfirmTimer.current)
-                  setConfirmingKey(false)
-                  localStorage.removeItem('anthropic-api-key')
-                  setApiKey('')
-                } else {
-                  setConfirmingKey(true)
-                  keyConfirmTimer.current = setTimeout(() => setConfirmingKey(false), 3000)
-                }
-              }}
-              className={`text-[11px] transition-colors ${
-                confirmingKey
-                  ? 'text-red-400'
-                  : 'text-gray-500 hover:text-gray-300'
-              }`}
-              title={confirmingKey ? 'Click again to confirm — your key will be cleared' : 'Change API key'}
-            >
-              {confirmingKey ? 'Confirm?' : 'Change Key'}
-            </button>
-          </div>
+        {/* Fixed inner width so content doesn't reflow while the desktop sidebar animates */}
+        <div className={isDesktop ? 'w-72 h-full' : 'w-full h-full'}>
+          <Sidebar
+            searchRef={searchRef}
+            onNavigate={handleNavigate}
+            onDeleted={setUndo}
+            onClose={closeSidebar}
+            onOpenDev={() => setDevOpen(true)}
+            onChangeKey={() => {
+              localStorage.removeItem('anthropic-api-key')
+              setApiKey('')
+            }}
+          />
         </div>
+      </aside>
 
+      <main className="flex-1 flex flex-col min-w-0">
+        <Header showSidebarButton={!sidebarVisible} onOpenSidebar={openSidebar} />
         <div className="flex-1 min-h-0">
-          <ChatContainer apiKey={apiKey} model={MODELS[modelKey]} />
+          <ChatContainer apiKey={apiKey} />
         </div>
-      </div>
+      </main>
+
+      {undo && (
+        <div
+          role="status"
+          className="fixed z-50 left-1/2 -translate-x-1/2 bottom-24 flex items-center gap-3 pl-4 pr-1.5 py-1.5 rounded-full bg-gray-100 text-gray-950 text-sm shadow-xl"
+        >
+          {undo.label}
+          <button
+            onClick={() => {
+              restore(undo)
+              setUndo(null)
+            }}
+            className="px-3 py-1 rounded-full font-medium text-amber-300 hover:bg-white/10"
+          >
+            Undo
+          </button>
+        </div>
+      )}
+
+      {devOpen && <DevPanel onClose={closeDev} />}
     </div>
   )
 }

@@ -6,18 +6,20 @@ import {
   useCallback,
   type KeyboardEvent,
 } from 'react'
+import { v4 as uuid } from 'uuid'
 import { useConversation } from '../context/ConversationContext'
 import { MessageBubble } from './MessageBubble'
 import { ForkPopup } from './ForkPopup'
 import { SuggestionPopup } from './SuggestionPopup'
-import { BreadcrumbNav } from './BreadcrumbNav'
+import { ChevronLeftIcon, ForkIcon } from './icons'
 import { streamChat, generateTitle } from '../utils/api'
 import { parseSuggestions } from '../utils/suggestions'
-import type { Message } from '../types'
+import { recordUsage } from '../utils/db'
+import { MODES, MODE_ORDER, sessionMode, rememberMode, type ModeConfig } from '../utils/modes'
+import type { Message, ResponseMode } from '../types'
 
 interface Props {
   apiKey: string
-  model: string
 }
 
 interface PendingFork {
@@ -38,34 +40,53 @@ interface PendingSuggestion {
   messageId: string
 }
 
-interface RetryInfo {
+/** Everything one streamed reply needs; kept so a failed request can be retried as-is. */
+interface StreamJob {
   threadId: string
-  assistantMsgId: string
+  sessionId: string
+  // Thread ids from the session root down to threadId, for the Developer panel's cache estimates
+  lineage: string[]
+  mode: ModeConfig
   messagesForApi: Message[]
-  forkContext?: string
   content: string
   needsTitle: boolean
 }
 
-export function ChatContainer({ apiKey, model }: Props) {
+interface SendOptions {
+  content: string
+  threadId: string
+  // The highlighted passage the question is about ("Ask here" and forks)
+  passage?: string
+  // For a just-created fork whose thread isn't in state yet
+  priorMessages?: Message[]
+  lineage?: string[]
+  sessionId?: string
+}
+
+export function ChatContainer({ apiKey }: Props) {
   const {
     state,
     activeThread,
+    activeSession,
     addUserMessage,
     addAssistantMessage,
     appendStream,
     finishStream,
     removeMessage,
     createFork,
+    getThreadPath,
+    setActiveThread,
     setThreadTitle,
+    setSessionMode,
   } = useConversation()
 
   const [input, setInput] = useState('')
   const [isStreaming, setIsStreaming] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [retryInfo, setRetryInfo] = useState<RetryInfo | null>(null)
+  const [retryJob, setRetryJob] = useState<{ job: StreamJob; assistantMsgId: string } | null>(null)
   const [pendingFork, setPendingFork] = useState<PendingFork | null>(null)
   const [pendingSuggestion, setPendingSuggestion] = useState<PendingSuggestion | null>(null)
+  const [showInherited, setShowInherited] = useState(false)
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
@@ -90,46 +111,81 @@ export function ChatContainer({ apiKey, model }: Props) {
     setPendingFork(null)
     setPendingSuggestion(null)
     setError(null)
-    setRetryInfo(null)
+    setRetryJob(null)
+    setShowInherited(false)
   }, [state.activeThreadId])
+
+  // A fresh chat is ready to type into (not on touch screens, where it would pop the keyboard)
+  useEffect(() => {
+    if (activeThread.messages.length === 0 && window.matchMedia('(pointer: fine)').matches) {
+      inputRef.current?.focus()
+    }
+  }, [state.activeThreadId, activeThread.messages.length])
 
   // Core streaming function — shared by sendMessage and retryLast
   const doStream = useCallback(
-    async (
-      threadId: string,
-      assistantMsgId: string,
-      messagesForApi: Message[],
-      forkContext: string | undefined,
-      content: string,
-      needsTitle: boolean,
-    ) => {
+    async (job: StreamJob, assistantMsgId: string) => {
+      const { threadId, sessionId, lineage, mode, messagesForApi, content, needsTitle } = job
       setError(null)
-      setRetryInfo(null)
+      setRetryJob(null)
       setIsStreaming(true)
 
       const controller = new AbortController()
       abortControllerRef.current = controller
       accumulatedContentRef.current = ''
+      const startedAt = Date.now()
 
-      await streamChat(apiKey, messagesForApi, {
+      await streamChat(apiKey, mode, messagesForApi, {
         onChunk: (chunk) => {
           accumulatedContentRef.current += chunk
           appendStream(threadId, assistantMsgId, chunk)
         },
-        onDone: (usage) => {
+        onDone: (result) => {
           const { content: cleanContent, suggestions } = parseSuggestions(accumulatedContentRef.current)
-          finishStream(
-            threadId,
-            assistantMsgId,
-            usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, model } : undefined,
-            cleanContent,
-            suggestions,
-          )
+          finishStream(threadId, assistantMsgId, result.usage ?? undefined, cleanContent, suggestions)
           setIsStreaming(false)
           abortControllerRef.current = null
+
+          if (result.usage) {
+            recordUsage({
+              id: uuid(),
+              ts: startedAt,
+              purpose: 'chat',
+              mode: mode.id,
+              sessionId,
+              threadId,
+              lineage,
+              usage: result.usage,
+              thinkingTokens: result.thinkingTokens,
+              stopReason: result.stopReason,
+              aborted: result.aborted,
+            })
+          }
+
+          if (result.stopReason === 'refusal') {
+            const category = result.refusalCategory ? ` (${result.refusalCategory})` : ''
+            setError(`Claude declined to answer this${category}. Try rephrasing the question.`)
+          } else if (result.stopReason === 'max_tokens') {
+            setError('This reply reached the length limit and was cut off.')
+          }
+
           if (needsTitle) {
-            generateTitle(apiKey, content, model).then((title) => {
+            const titleStartedAt = Date.now()
+            generateTitle(apiKey, content).then(({ title, usage }) => {
               if (title) setThreadTitle(threadId, title)
+              if (usage) {
+                recordUsage({
+                  id: uuid(),
+                  ts: titleStartedAt,
+                  purpose: 'title',
+                  mode: null,
+                  sessionId,
+                  threadId,
+                  lineage,
+                  usage,
+                  stopReason: null,
+                })
+              }
             })
           }
         },
@@ -138,54 +194,86 @@ export function ChatContainer({ apiKey, model }: Props) {
           setIsStreaming(false)
           abortControllerRef.current = null
           setError(err.message)
-          setRetryInfo({ threadId, assistantMsgId, messagesForApi, forkContext, content, needsTitle })
+          setRetryJob({ job, assistantMsgId })
         },
-      }, forkContext, controller.signal, model)
+      }, controller.signal)
     },
-    [apiKey, model, appendStream, finishStream, setThreadTitle],
+    [apiKey, appendStream, finishStream, setThreadTitle],
   )
 
   const sendMessage = useCallback(
-    async (content: string, threadId: string, priorMessages?: Message[], forkContext?: string) => {
+    async ({ content, threadId, passage, priorMessages, lineage, sessionId }: SendOptions) => {
       if (!content.trim() || isStreaming) return
 
-      addUserMessage(threadId, content)
+      addUserMessage(threadId, content, passage)
       const assistantMsg = addAssistantMessage(threadId)
 
-      // Use provided prior messages (e.g. from a just-created fork whose thread
-      // isn't in state yet) or fall back to what's currently in state
-      const contextMessages =
-        priorMessages ?? state.threads[threadId]?.messages ?? []
-      // When forking, inject the highlighted passage into the API message so the
-      // LLM knows exactly what the question is about, regardless of how terse
-      // the user's question is (e.g. "Tell me more", "Why is this?").
-      const apiContent = forkContext
-        ? `My question is specifically about this highlighted passage: "${forkContext}"\n\n${content}`
-        : content
-      const messagesForApi = [
+      const thread = state.threads[threadId]
+      const contextMessages = priorMessages ?? thread?.messages ?? []
+      const messagesForApi: Message[] = [
         ...contextMessages.filter((m) => !m.streaming),
-        { id: 'tmp', role: 'user' as const, content: apiContent, forks: [], suggestions: [], streaming: false },
+        { id: 'pending', role: 'user', content, passage, forks: [], suggestions: [] },
       ]
 
+      const resolvedSessionId = sessionId ?? thread?.sessionId ?? state.activeSessionId
+      const session = state.sessions.find((s) => s.id === resolvedSessionId)
+
       // Is this the first user message in a root thread with no title yet?
-      const thread = state.threads[threadId]
       const isRootThread = thread?.parentThreadId === null
       const isFirstMessage = (thread?.messages.filter((m) => m.role === 'user').length ?? 0) === 0
       const needsTitle = isRootThread && isFirstMessage && !thread?.title
 
-      await doStream(threadId, assistantMsg.id, messagesForApi, forkContext, content, needsTitle)
+      await doStream(
+        {
+          threadId,
+          sessionId: resolvedSessionId,
+          lineage: lineage ?? getThreadPath(threadId).map((t) => t.id),
+          mode: MODES[sessionMode(session)],
+          messagesForApi,
+          content,
+          needsTitle,
+        },
+        assistantMsg.id,
+      )
     },
-    [isStreaming, state.threads, addUserMessage, addAssistantMessage, doStream],
+    [isStreaming, state.threads, state.sessions, state.activeSessionId, addUserMessage, addAssistantMessage, getThreadPath, doStream],
   )
 
   const retryLast = useCallback(async () => {
-    if (!retryInfo || isStreaming) return
-    const { threadId, assistantMsgId, messagesForApi, forkContext, content, needsTitle } = retryInfo
+    if (!retryJob || isStreaming) return
+    const { job, assistantMsgId } = retryJob
     // Swap out the failed (empty/partial) assistant message for a fresh placeholder
-    removeMessage(threadId, assistantMsgId)
-    const newAssistantMsg = addAssistantMessage(threadId)
-    await doStream(threadId, newAssistantMsg.id, messagesForApi, forkContext, content, needsTitle)
-  }, [retryInfo, isStreaming, removeMessage, addAssistantMessage, doStream])
+    removeMessage(job.threadId, assistantMsgId)
+    const newAssistantMsg = addAssistantMessage(job.threadId)
+    await doStream(job, newAssistantMsg.id)
+  }, [retryJob, isStreaming, removeMessage, addAssistantMessage, doStream])
+
+  /** Ask in a new fork: the fork inherits the history up to the selected reply. */
+  function forkAndAsk(messageId: string, selectedText: string, startOffset: number, endOffset: number, question: string) {
+    const { newThreadId, parentThreadId, inheritedMessages } = createFork(
+      state.activeThreadId,
+      messageId,
+      selectedText,
+      startOffset,
+      endOffset,
+      question, // forkQuestion must match the user message content for the quote to render
+    )
+    sendMessage({
+      content: question,
+      threadId: newThreadId,
+      passage: selectedText,
+      priorMessages: inheritedMessages,
+      lineage: [...getThreadPath(parentThreadId).map((t) => t.id), newThreadId],
+      sessionId: state.threads[parentThreadId]?.sessionId,
+    })
+  }
+
+  function selectMode(mode: ResponseMode) {
+    if (!activeSession) return
+    rememberMode(mode)
+    setSessionMode(activeSession.id, mode)
+    inputRef.current?.focus()
+  }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -198,7 +286,7 @@ export function ChatContainer({ apiKey, model }: Props) {
     const content = input.trim()
     if (!content || isStreaming) return
     setInput('')
-    sendMessage(content, state.activeThreadId)
+    sendMessage({ content, threadId: state.activeThreadId })
   }
 
   function handleTextSelect(
@@ -221,27 +309,15 @@ export function ChatContainer({ apiKey, model }: Props) {
     setPendingFork(null)
     window.getSelection()?.removeAllRanges()
     const displayQuestion = formatSuggestionQuestion(question, selectedText)
-    sendMessage(displayQuestion, state.activeThreadId, undefined, selectedText)
+    sendMessage({ content: displayQuestion, threadId: state.activeThreadId, passage: selectedText })
   }
 
   function handleFork(question: string) {
     if (!pendingFork) return
-    const { selectedText } = pendingFork
-    const displayQuestion = formatSuggestionQuestion(question, selectedText)
-
-    const { newThreadId, inheritedMessages } = createFork(
-      state.activeThreadId,
-      pendingFork.messageId,
-      selectedText,
-      pendingFork.startOffset,
-      pendingFork.endOffset,
-      displayQuestion,
-    )
-
+    const { selectedText, messageId, startOffset, endOffset } = pendingFork
     setPendingFork(null)
     window.getSelection()?.removeAllRanges()
-
-    sendMessage(displayQuestion, newThreadId, inheritedMessages, selectedText)
+    forkAndAsk(messageId, selectedText, startOffset, endOffset, formatSuggestionQuestion(question, selectedText))
   }
 
   function formatSuggestionQuestion(question: string, selectedText: string): string {
@@ -270,25 +346,14 @@ export function ChatContainer({ apiKey, model }: Props) {
     // When using the default question, label it with the passage so the user
     // can tell which suggestion they acted on.
     const displayQuestion = formatSuggestionQuestion(question, selectedText)
-    sendMessage(displayQuestion, state.activeThreadId, undefined, selectedText)
+    sendMessage({ content: displayQuestion, threadId: state.activeThreadId, passage: selectedText })
   }
 
   function handleSuggestionFork(question: string) {
     if (!pendingSuggestion) return
     const { selectedText, messageId, startOffset, endOffset } = pendingSuggestion
-    const displayQuestion = formatSuggestionQuestion(question, selectedText)
-
-    const { newThreadId, inheritedMessages } = createFork(
-      state.activeThreadId,
-      messageId,
-      selectedText,
-      startOffset,
-      endOffset,
-      displayQuestion, // forkQuestion must match the user message content for the quote to render
-    )
-
     setPendingSuggestion(null)
-    sendMessage(displayQuestion, newThreadId, inheritedMessages, selectedText)
+    forkAndAsk(messageId, selectedText, startOffset, endOffset, formatSuggestionQuestion(question, selectedText))
   }
 
   const isEmpty = activeThread.messages.length === 0
@@ -296,68 +361,88 @@ export function ChatContainer({ apiKey, model }: Props) {
 
   return (
     <div className="flex flex-col h-full relative">
-      <BreadcrumbNav />
-
-      {/* Fork context banner */}
-      {isForkedThread && activeThread.forkContext && (
-        <div className="px-4 py-2 bg-amber-500/10 border-b border-amber-400/20 flex items-start gap-2">
-          <svg
-            width="12"
-            height="12"
-            viewBox="0 0 16 16"
-            fill="#f59e0b"
-            className="flex-shrink-0 mt-0.5"
-          >
-            <path d="M5 3.25a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0zm0 2.122a2.25 2.25 0 1 0-1.5 0v.878A2.25 2.25 0 0 0 5.75 8.5h1.5v2.128a2.251 2.251 0 1 0 1.5 0V8.5h1.5a2.25 2.25 0 0 0 2.25-2.25v-.878a2.25 2.25 0 1 0-1.5 0v.878a.75.75 0 0 1-.75.75h-4.5A.75.75 0 0 1 5 6.25v-.878zm3.75 7.378a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0zm3-8.75a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0z" />
-          </svg>
-          <span className="text-xs text-amber-700">
-            Forked from: "
-            {activeThread.forkContext.length > 100
-              ? activeThread.forkContext.slice(0, 100) + '…'
-              : activeThread.forkContext}
-            "
-          </span>
-        </div>
-      )}
-
       {/* Messages */}
       <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-4">
         <div className="max-w-2xl mx-auto w-full">
         {isEmpty ? (
-          <EmptyState isForked={isForkedThread} />
+          <EmptyState
+            isForked={isForkedThread}
+            mode={sessionMode(activeSession)}
+            onSelectMode={selectMode}
+          />
         ) : (() => {
-          // In forked threads, dim all messages that were inherited from the parent
-          // (i.e. everything before the fork question message)
+          // In a fork, messages before the fork question were inherited from the parent.
+          // Collapsed by default to the reply the fork came from.
           const forkQuestionIdx = isForkedThread
             ? activeThread.messages.findIndex(
                 (m) => m.role === 'user' && m.content === activeThread.forkQuestion,
               )
             : -1
+          const inheritedCount = Math.max(0, forkQuestionIdx)
+          const parentThread = activeThread.parentThreadId ? state.threads[activeThread.parentThreadId] : undefined
+          const parentLabel = parentThread
+            ? parentThread.parentThreadId === null
+              ? 'the main thread'
+              : `"${(parentThread.forkContext ?? 'fork').slice(0, 40)}"`
+            : 'the parent'
+          const hiddenCount = showInherited ? 0 : Math.max(0, inheritedCount - 1)
 
-          return activeThread.messages.map((message, index) => {
-            const isInherited = forkQuestionIdx > 0 && index < forkQuestionIdx
-            return (
-              <div key={message.id} className={isInherited ? 'opacity-35 pointer-events-none' : undefined}>
-                <MessageBubble
-                  message={message}
-                  pendingSelection={
-                    pendingFork?.messageId === message.id
-                      ? { startOffset: pendingFork.startOffset, endOffset: pendingFork.endOffset }
-                      : undefined
-                  }
-                  forkContext={
-                    isForkedThread &&
-                    message.role === 'user' &&
-                    message.content === activeThread.forkQuestion
-                      ? activeThread.forkContext ?? undefined
-                      : undefined
-                  }
-                  onTextSelect={handleTextSelect}
-                  onSuggestionSelect={handleSuggestionSelect}
-                />
-              </div>
-            )
-          })
+          return (
+            <>
+              {hiddenCount > 0 && (
+                <button
+                  onClick={() => setShowInherited(true)}
+                  className="mx-auto mb-4 flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-gray-700 text-xs text-gray-500 hover:text-gray-200 hover:border-gray-600 transition-colors"
+                >
+                  Show {hiddenCount} earlier message{hiddenCount === 1 ? '' : 's'} from {parentLabel}
+                </button>
+              )}
+              {activeThread.messages.map((message, index) => {
+                if (index < hiddenCount) return null
+                const isInherited = index < inheritedCount
+                return (
+                  <div key={message.id}>
+                    {index === inheritedCount && inheritedCount > 0 && parentThread && (
+                      <div className="flex items-center gap-3 my-6 text-xs text-gray-500" role="separator">
+                        <span className="h-px flex-1 bg-gray-700/70" />
+                        <span className="flex items-center gap-1.5">
+                          <ForkIcon className="text-amber-600" /> Forked here
+                        </span>
+                        <span className="text-gray-700">·</span>
+                        <button
+                          onClick={() => setActiveThread(parentThread.id)}
+                          className="flex items-center gap-1 hover:text-gray-200 transition-colors"
+                        >
+                          <ChevronLeftIcon size={12} /> Back to {parentLabel}
+                        </button>
+                        <span className="h-px flex-1 bg-gray-700/70" />
+                      </div>
+                    )}
+                    <div className={isInherited ? 'opacity-40 pointer-events-none select-none' : undefined}>
+                      <MessageBubble
+                        message={message}
+                        pendingSelection={
+                          pendingFork?.messageId === message.id
+                            ? { startOffset: pendingFork.startOffset, endOffset: pendingFork.endOffset }
+                            : undefined
+                        }
+                        forkContext={
+                          message.role !== 'user'
+                            ? undefined
+                            : message.passage ??
+                              (isForkedThread && message.content === activeThread.forkQuestion
+                                ? activeThread.forkContext ?? undefined
+                                : undefined)
+                        }
+                        onTextSelect={handleTextSelect}
+                        onSuggestionSelect={handleSuggestionSelect}
+                      />
+                    </div>
+                  </div>
+                )
+              })}
+            </>
+          )
         })()}
         <div ref={messagesEndRef} />
         </div>
@@ -370,7 +455,7 @@ export function ChatContainer({ apiKey, model }: Props) {
             <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM8 9a.75.75 0 0 0 .75-.75V3a.75.75 0 0 0-1.5 0v5.25A.75.75 0 0 0 8 9Zm.75 2.25a.75.75 0 1 0-1.5 0 .75.75 0 0 0 1.5 0Z" />
           </svg>
           <span className="flex-1 min-w-0 break-words">{error}</span>
-          {retryInfo && (
+          {retryJob && (
             <button
               onClick={retryLast}
               className="flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded bg-red-600/80 text-white hover:bg-red-500 transition-colors font-medium"
@@ -382,7 +467,7 @@ export function ChatContainer({ apiKey, model }: Props) {
             </button>
           )}
           <button
-            onClick={() => { setError(null); setRetryInfo(null) }}
+            onClick={() => { setError(null); setRetryJob(null) }}
             className="flex-shrink-0 text-red-600 hover:text-red-800"
           >
             ×
@@ -393,7 +478,7 @@ export function ChatContainer({ apiKey, model }: Props) {
       {/* Input */}
       <div className="px-3 pb-4 md:px-4" style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))' }}>
         <div className="max-w-2xl mx-auto w-full">
-        <div className="relative flex items-end gap-2 bg-gray-800 border border-gray-600 rounded-xl p-2 focus-within:border-gray-500 transition-colors">
+        <div className="relative flex items-end gap-2 bg-[#fffdf9] border border-gray-700 rounded-2xl p-2 pl-3 shadow-sm focus-within:border-gray-600 focus-within:shadow-md transition-[border-color,box-shadow]">
           <textarea
             ref={inputRef}
             value={input}
@@ -403,20 +488,18 @@ export function ChatContainer({ apiKey, model }: Props) {
               e.target.style.height = Math.min(e.target.scrollHeight, 160) + 'px'
             }}
             onKeyDown={handleKeyDown}
-            placeholder={
-              isStreaming
-                ? 'Waiting for response…'
-                : 'Message Claude… (Shift+Enter for newline)'
-            }
+            placeholder={isStreaming ? 'Waiting for the reply…' : 'Ask anything…'}
+            aria-label="Message" 
             disabled={isStreaming}
             rows={1}
-            className="flex-1 bg-transparent text-sm text-gray-100 placeholder-gray-500 resize-none focus:outline-none min-h-[24px] max-h-[160px] overflow-y-auto py-1 px-1"
+            className="flex-1 bg-transparent text-base text-gray-100 placeholder-gray-500 resize-none focus:outline-none min-h-[28px] max-h-[160px] overflow-y-auto py-1.5"
           />
           {isStreaming ? (
             <button
               onClick={() => abortControllerRef.current?.abort()}
               title="Stop generating"
-              className="flex-shrink-0 p-2 rounded-lg bg-red-600/80 text-white hover:bg-red-500 transition-colors"
+              aria-label="Stop generating"
+              className="flex-shrink-0 grid place-items-center w-9 h-9 rounded-xl bg-gray-100 text-gray-950 hover:bg-gray-300 transition-colors"
             >
               <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
                 <rect x="3" y="3" width="10" height="10" rx="1.5" />
@@ -426,7 +509,8 @@ export function ChatContainer({ apiKey, model }: Props) {
             <button
               onClick={handleSend}
               disabled={!input.trim()}
-              className="flex-shrink-0 p-2 rounded-lg bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              aria-label="Send"
+              className="flex-shrink-0 grid place-items-center w-9 h-9 rounded-xl bg-gray-100 text-gray-950 hover:bg-gray-300 disabled:bg-gray-800 disabled:text-gray-500 disabled:cursor-not-allowed transition-colors"
             >
               <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
                 <path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z" />
@@ -434,11 +518,10 @@ export function ChatContainer({ apiKey, model }: Props) {
             </button>
           )}
         </div>
-        <div className="mt-1.5 px-1 flex items-center gap-2">
-          <p className="text-[10px] text-gray-600">
-            Highlight any text in a response to fork a new conversation
-          </p>
-        </div>
+        <p className="mt-1.5 px-1 text-center text-[11px] text-gray-500">
+          Highlight text in a reply to ask about it or branch off
+          <span className="hidden md:inline"> · Shift+Enter for a new line</span>
+        </p>
         </div>
       </div>
 
@@ -472,31 +555,62 @@ export function ChatContainer({ apiKey, model }: Props) {
   )
 }
 
-function EmptyState({ isForked }: { isForked: boolean }) {
-  return (
-    <div className="flex flex-col items-center justify-center h-full min-h-[300px] gap-4 text-center px-8">
-      <div className="w-12 h-12 rounded-2xl bg-blue-500/20 border border-blue-400/30 flex items-center justify-center">
-        <svg width="24" height="24" viewBox="0 0 16 16" fill="#60a5fa">
-          <path d="M0 2a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H2.5a1 1 0 0 0-.8.4l-1.9 2.533A.5.5 0 0 1 0 15V2Z" />
-        </svg>
+function EmptyState({
+  isForked,
+  mode,
+  onSelectMode,
+}: {
+  isForked: boolean
+  mode: ResponseMode
+  onSelectMode: (mode: ResponseMode) => void
+}) {
+  if (isForked) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full min-h-[300px] gap-4 text-center px-8">
+        <h3 className="text-sm font-medium text-gray-300">Forked thread</h3>
+        <p className="text-xs text-gray-500 max-w-xs">
+          This is a fork — your question has been sent. Continue exploring this
+          direction, then navigate back to the main thread when you&apos;re done.
+        </p>
       </div>
-      {isForked ? (
-        <>
-          <h3 className="text-sm font-medium text-gray-300">Forked thread</h3>
-          <p className="text-xs text-gray-500 max-w-xs">
-            This is a fork — your question has been sent. Continue exploring this
-            direction, then navigate back to the main thread when you&apos;re done.
-          </p>
-        </>
-      ) : (
-        <>
-          <h3 className="text-sm font-medium text-gray-300">Start a conversation</h3>
-          <p className="text-xs text-gray-500 max-w-xs">
-            Ask Claude anything. You can highlight any part of a response to fork a
-            new thread and explore it in depth — like a Wikipedia rabbit hole.
-          </p>
-        </>
-      )}
+    )
+  }
+
+  return (
+    <div className="flex flex-col items-center justify-center h-full min-h-[360px] gap-6 text-center px-4">
+      <div>
+        <h3 className="text-base font-medium text-gray-300">What kind of conversation?</h3>
+        <p className="mt-1 text-xs text-gray-500 max-w-sm mx-auto">
+          Pick a response style, then ask anything. Highlight any part of a reply to branch off
+          and explore it — like a Wikipedia rabbit hole.
+        </p>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 w-full max-w-xl" role="radiogroup" aria-label="Response style">
+        {MODE_ORDER.map((id) => {
+          const m = MODES[id]
+          const selected = id === mode
+          return (
+            <button
+              key={id}
+              role="radio"
+              aria-checked={selected}
+              onClick={() => onSelectMode(id)}
+              className={`text-left rounded-xl border px-3.5 py-3 transition-colors ${
+                selected
+                  ? 'border-amber-600 bg-amber-500/10'
+                  : 'border-gray-700 hover:border-gray-500 hover:bg-gray-900'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <span className={`text-sm font-semibold ${selected ? 'text-amber-800' : 'text-gray-300'}`}>
+                  {m.label}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-gray-500 leading-snug">{m.tagline}</p>
+            </button>
+          )
+        })}
+      </div>
     </div>
   )
 }

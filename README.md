@@ -14,18 +14,20 @@ Most chat interfaces are a single linear thread. The moment a response sparks a 
 
 ## Features
 
+- **Three response types** — pick per conversation: *Quick-fire* (Haiku 5.5, short and fast), *Water cooler* (Sonnet 5.5, low effort, conversational), *Deep discussion* (Sonnet 5.5, high effort, rigorous), each with its own system prompt
 - **Fork from any response** — select text in an assistant message to open a popup; choose to ask in the current thread or fork into a new one with a custom or default question
 - **AI-suggested fork points** — Claude proactively underlines passages worth exploring; click any underline to get an "Ask here" or "New thread" popup with a pre-filled question
 - **Tree navigation** — sidebar shows all sessions and their forked threads; breadcrumb bar shows where you are in the hierarchy
 - **Inherited context** — forked threads carry the full parent conversation history so Claude always has context
-- **Persistent sessions** — all conversations saved to localStorage; installable as a PWA to prevent eviction
+- **Persistent sessions** — conversations saved in IndexedDB (migrated automatically from older localStorage saves); installable as a PWA to prevent eviction
+- **Prompt caching** — 1-hour cache on every conversation and fork; a Developer panel (the small "Dev" button) shows local cost metrics: spend, savings vs no cache, and a 5-minute-cache estimate
 
 ## Stack
 
 - React 19 + TypeScript + Vite
 - Tailwind CSS v4
-- `@anthropic-ai/sdk` (streaming, `claude-haiku-5-5`, `claude-sonnet-5-5`)
-- `uuid`, localStorage
+- `@anthropic-ai/sdk` 1.x (streaming, prompt caching, `claude-haiku-5-5`, `claude-sonnet-5-5`)
+- `uuid`, IndexedDB
 
 ## Getting started
 

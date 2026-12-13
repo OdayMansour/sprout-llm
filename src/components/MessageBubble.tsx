@@ -302,22 +302,8 @@ export function MessageBubble({ message, forkContext, pendingSelection, onTextSe
   }
 
   if (isUser) {
-    const parentThreadId = forkContext
-      ? (state.threads[state.activeThreadId]?.parentThreadId ?? null)
-      : null
-
     return (
-      <div className="flex justify-end items-center gap-2 mb-4">
-        {parentThreadId && (
-          <button
-            onClick={() => setActiveThread(parentThreadId)}
-            className="flex-shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-stone-500 hover:text-stone-300 hover:bg-stone-700/60 transition-colors"
-            title="Go back to parent thread"
-          >
-            <ParentThreadIcon />
-            <span className="text-xs font-medium">Return from fork</span>
-          </button>
-        )}
+      <div className="flex justify-end mb-5">
         <div className="bg-stone-800 text-stone-100 rounded-2xl rounded-tr-sm px-4 py-3 max-w-[75%] text-base leading-relaxed">
           {forkContext && (
             <div className="mb-2 pl-3 border-l-2 border-stone-500/60 text-stone-400 text-xs italic line-clamp-3">
@@ -551,13 +537,6 @@ function ForkIcon() {
   )
 }
 
-function ParentThreadIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor">
-      <path d="M5 3.25a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0zm0 2.122a2.25 2.25 0 1 0-1.5 0v.878A2.25 2.25 0 0 0 5.75 8.5h1.5v2.128a2.251 2.251 0 1 0 1.5 0V8.5h1.5a2.25 2.25 0 0 0 2.25-2.25v-.878a2.25 2.25 0 1 0-1.5 0v.878a.75.75 0 0 1-.75.75h-4.5A.75.75 0 0 1 5 6.25v-.878zm3.75 7.378a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0zm3-8.75a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0z" />
-    </svg>
-  )
-}
 
 function SparkleIcon() {
   return (

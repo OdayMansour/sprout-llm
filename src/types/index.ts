@@ -1,7 +1,32 @@
+export type ResponseMode = 'quick' | 'cooler' | 'deep'
+
 export interface TokenUsage {
+  model: string
+  // Uncached input tokens (with caching on, only the tail after the last cache breakpoint)
   inputTokens: number
   outputTokens: number
-  model: string
+  // Prompt-cache accounting (absent on messages recorded before caching was added)
+  cacheWrite5m?: number
+  cacheWrite1h?: number
+  cacheRead?: number
+}
+
+/** One billed API request, kept locally for the Developer panel. */
+export interface UsageRecord {
+  id: string
+  // Request start time (ms) — cache lifetimes are measured start-to-start
+  ts: number
+  purpose: 'chat' | 'title'
+  mode: ResponseMode | null
+  sessionId: string
+  threadId: string
+  // Thread ids from the session root down to `threadId`; a request can read
+  // cache entries written by any thread on this path
+  lineage: string[]
+  usage: TokenUsage
+  thinkingTokens?: number
+  stopReason: string | null
+  aborted?: boolean
 }
 
 export interface ForkSuggestion {
@@ -32,6 +57,9 @@ export interface Message {
   forks: ForkMark[]
   // AI-suggested fork points, populated after streaming finishes
   suggestions: ForkSuggestion[]
+  // User messages only: the highlighted passage this question is about ("Ask here" or a fork question).
+  // Sent to the API inside the user turn, so the system prompt never changes.
+  passage?: string
   // Whether this message is still being streamed
   streaming?: boolean
   // Token usage recorded when this message finished streaming (assistant messages only)
@@ -61,6 +89,12 @@ export interface Thread {
 export interface Session {
   id: string
   rootThreadId: string
+  // Response type, chosen before the first message; absent on older sessions (treated as 'cooler')
+  mode?: ResponseMode
+  // Last time a message was added (for sorting and date groups); absent on older sessions
+  updatedAt?: number
+  // Thread to reopen when the session is selected
+  lastThreadId?: string
   createdAt: number
 }
 
@@ -68,5 +102,15 @@ export interface ConversationState {
   sessions: Session[]
   threads: Record<string, Thread>
   activeSessionId: string
+  activeThreadId: string
+}
+
+/** What a delete removed, so it can be undone. */
+export interface DeletedSnapshot {
+  label: string
+  sessions: Session[]
+  threads: Thread[]
+  // For a deleted fork: the mark to put back on the parent's message
+  forkMark?: { parentThreadId: string; messageId: string; mark: ForkMark }
   activeThreadId: string
 }

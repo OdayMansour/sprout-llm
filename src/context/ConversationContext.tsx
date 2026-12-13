@@ -1,11 +1,13 @@
-import { createContext, useContext, useReducer, useCallback, type ReactNode } from 'react'
+import { createContext, useContext, useReducer, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { v4 as uuid } from 'uuid'
-import type { ConversationState, Session, Thread, Message, ForkMark, ForkSuggestion, TokenUsage } from '../types'
+import type { ConversationState, Session, Thread, Message, ForkMark, ForkSuggestion, TokenUsage, ResponseMode, DeletedSnapshot } from '../types'
+import { loadState, saveDiff, requestPersistence } from '../utils/db'
+import { lastUsedMode } from '../utils/modes'
 
 function createSessionAndRoot(): { session: Session; rootThread: Thread } {
   const sessionId = uuid()
   const rootThreadId = uuid()
-  const session: Session = { id: sessionId, rootThreadId, createdAt: Date.now() }
+  const session: Session = { id: sessionId, rootThreadId, createdAt: Date.now(), mode: lastUsedMode() }
   const rootThread: Thread = {
     id: rootThreadId,
     sessionId,
@@ -18,6 +20,19 @@ function createSessionAndRoot(): { session: Session; rootThread: Thread } {
     createdAt: Date.now(),
   }
   return { session, rootThread }
+}
+
+function patchSession(state: ConversationState, sessionId: string, patch: Partial<Session>): Session[] {
+  return state.sessions.map((s) => (s.id === sessionId ? { ...s, ...patch } : s))
+}
+
+export function lastActivity(session: Session): number {
+  return session.updatedAt ?? session.createdAt
+}
+
+/** A session nobody has written in yet (the "New chat" placeholder). */
+export function isEmptySession(session: Session, threads: Record<string, Thread>): boolean {
+  return (threads[session.rootThreadId]?.messages.length ?? 0) === 0
 }
 
 /** BFS to collect a thread ID and all its descendant thread IDs. */
@@ -34,33 +49,7 @@ function getDescendantIds(threadId: string, threads: Record<string, Thread>): Se
   return result
 }
 
-function initialState(): ConversationState {
-  const saved = localStorage.getItem('sprout')
-  if (saved) {
-    try {
-      const parsed = JSON.parse(saved)
-      // Migration from old format (had rootThreadId at top level, no sessions array)
-      if (!parsed.sessions) {
-        const sessionId = 'session-legacy'
-        const rootThreadId = parsed.rootThreadId as string
-        const migratedThreads: Record<string, Thread> = Object.fromEntries(
-          Object.entries(parsed.threads as Record<string, Thread>).map(([id, t]) => [
-            id,
-            { ...t, sessionId },
-          ]),
-        )
-        return {
-          sessions: [{ id: sessionId, rootThreadId, createdAt: Date.now() }],
-          threads: migratedThreads,
-          activeSessionId: sessionId,
-          activeThreadId: parsed.activeThreadId as string,
-        }
-      }
-      return parsed as ConversationState
-    } catch {
-      // ignore corrupt data
-    }
-  }
+function freshState(): ConversationState {
   const { session, rootThread } = createSessionAndRoot()
   return {
     sessions: [session],
@@ -91,19 +80,27 @@ type Action =
       newThread: Thread
     }
   | { type: 'NEW_SESSION'; session: Session; rootThread: Thread }
+  | { type: 'SET_SESSION_MODE'; sessionId: string; mode: ResponseMode }
   | { type: 'SET_THREAD_TITLE'; threadId: string; title: string }
   | { type: 'DELETE_THREAD'; threadId: string }
   | { type: 'DELETE_SESSION'; sessionId: string }
+  | { type: 'RESTORE'; snapshot: DeletedSnapshot }
+  | { type: 'PRUNE_EMPTY_SESSIONS' }
 
 function reducer(state: ConversationState, action: Action): ConversationState {
   switch (action.type) {
     case 'SET_ACTIVE_THREAD': {
       const thread = state.threads[action.threadId]
       if (!thread) return state
+      const session = state.sessions.find((s) => s.id === thread.sessionId)
       return {
         ...state,
         activeThreadId: action.threadId,
         activeSessionId: thread.sessionId,
+        sessions:
+          session && session.lastThreadId !== action.threadId
+            ? patchSession(state, thread.sessionId, { lastThreadId: action.threadId })
+            : state.sessions,
       }
     }
 
@@ -112,6 +109,10 @@ function reducer(state: ConversationState, action: Action): ConversationState {
       if (!thread) return state
       return {
         ...state,
+        sessions:
+          action.message.role === 'user'
+            ? patchSession(state, thread.sessionId, { updatedAt: Date.now() })
+            : state.sessions,
         threads: {
           ...state.threads,
           [action.threadId]: {
@@ -197,6 +198,7 @@ function reducer(state: ConversationState, action: Action): ConversationState {
         ...state,
         activeThreadId: action.newThread.id,
         activeSessionId: action.newThread.sessionId,
+        sessions: patchSession(state, action.newThread.sessionId, { lastThreadId: action.newThread.id }),
         threads: {
           ...state.threads,
           [action.parentThreadId]: updatedParentThread,
@@ -227,6 +229,57 @@ function reducer(state: ConversationState, action: Action): ConversationState {
         },
         activeSessionId: action.session.id,
         activeThreadId: action.rootThread.id,
+      }
+    }
+
+    case 'SET_SESSION_MODE': {
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === action.sessionId ? { ...s, mode: action.mode } : s,
+        ),
+      }
+    }
+
+    case 'RESTORE': {
+      const { snapshot } = action
+      const threads = { ...state.threads }
+      for (const t of snapshot.threads) threads[t.id] = t
+      if (snapshot.forkMark) {
+        const { parentThreadId, messageId, mark } = snapshot.forkMark
+        const parent = threads[parentThreadId]
+        if (parent) {
+          threads[parentThreadId] = {
+            ...parent,
+            messages: parent.messages.map((m) =>
+              m.id === messageId && !m.forks.some((f) => f.id === mark.id)
+                ? { ...m, forks: [...m.forks, mark] }
+                : m,
+            ),
+          }
+        }
+      }
+      const known = new Set(state.sessions.map((s) => s.id))
+      const target = threads[snapshot.activeThreadId]
+      return {
+        ...state,
+        sessions: [...state.sessions, ...snapshot.sessions.filter((s) => !known.has(s.id))],
+        threads,
+        ...(target ? { activeThreadId: target.id, activeSessionId: target.sessionId } : {}),
+      }
+    }
+
+    case 'PRUNE_EMPTY_SESSIONS': {
+      const empty = new Set(
+        state.sessions
+          .filter((s) => s.id !== state.activeSessionId && isEmptySession(s, state.threads))
+          .map((s) => s.id),
+      )
+      if (empty.size === 0) return state
+      return {
+        ...state,
+        sessions: state.sessions.filter((s) => !empty.has(s.id)),
+        threads: Object.fromEntries(Object.entries(state.threads).filter(([, t]) => !empty.has(t.sessionId))),
       }
     }
 
@@ -276,7 +329,7 @@ function reducer(state: ConversationState, action: Action): ConversationState {
 
       // Deleting the active session — switch to most recent remaining session
       if (newSessions.length > 0) {
-        const next = [...newSessions].sort((a, b) => b.createdAt - a.createdAt)[0]
+        const next = [...newSessions].sort((a, b) => lastActivity(b) - lastActivity(a))[0]
         return {
           ...state,
           sessions: newSessions,
@@ -298,24 +351,12 @@ function reducer(state: ConversationState, action: Action): ConversationState {
   }
 }
 
-function persistMiddleware(
-  reducer: (s: ConversationState, a: Action) => ConversationState,
-) {
-  return (state: ConversationState, action: Action): ConversationState => {
-    const next = reducer(state, action)
-    // Don't persist mid-stream to avoid thrash
-    if (action.type !== 'APPEND_STREAM') {
-      localStorage.setItem('sprout', JSON.stringify(next))
-    }
-    return next
-  }
-}
-
 interface ConversationContextValue {
   state: ConversationState
   activeThread: Thread
   setActiveThread: (threadId: string) => void
-  addUserMessage: (threadId: string, content: string) => Message
+  activeSession: Session | undefined
+  addUserMessage: (threadId: string, content: string, passage?: string) => Message
   addAssistantMessage: (threadId: string) => Message
   appendStream: (threadId: string, messageId: string, chunk: string) => void
   finishStream: (threadId: string, messageId: string, tokenUsage?: TokenUsage, cleanContent?: string, suggestions?: ForkSuggestion[]) => void
@@ -327,30 +368,114 @@ interface ConversationContextValue {
     startOffset: number,
     endOffset: number,
     question: string,
-  ) => { forkMarkId: string; newThreadId: string; inheritedMessages: Message[] }
+  ) => { forkMarkId: string; newThreadId: string; parentThreadId: string; inheritedMessages: Message[] }
   getThreadPath: (threadId: string) => Thread[]
   setThreadTitle: (threadId: string, title: string) => void
   newSession: () => void
-  deleteThread: (threadId: string) => void
-  deleteSession: (sessionId: string) => void
+  openSession: (sessionId: string) => void
+  renameSession: (sessionId: string, title: string) => void
+  restore: (snapshot: DeletedSnapshot) => void
+  setSessionMode: (sessionId: string, mode: ResponseMode) => void
+  deleteThread: (threadId: string) => DeletedSnapshot | null
+  deleteSession: (sessionId: string) => DeletedSnapshot | null
 }
 
 const ConversationContext = createContext<ConversationContextValue | null>(null)
 
+/** Loads saved conversations from IndexedDB before rendering the app. */
 export function ConversationProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(persistMiddleware(reducer), undefined, initialState)
+  const [loaded, setLoaded] = useState<{ state: ConversationState; fromDisk: boolean } | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  useEffect(() => {
+    loadState()
+      .then((saved) => setLoaded(saved ? { state: saved, fromDisk: true } : { state: freshState(), fromDisk: false }))
+      .catch((err) => setLoadError(err instanceof Error ? err.message : String(err)))
+    requestPersistence().catch(() => {})
+  }, [])
+
+  if (loadError) {
+    return (
+      <div className="h-screen flex items-center justify-center p-8 text-sm text-gray-500 bg-gray-950">
+        Couldn't open saved conversations: {loadError}
+      </div>
+    )
+  }
+  if (!loaded) return <div className="h-screen bg-gray-950" />
+  return (
+    <LoadedConversationProvider initial={loaded.state} fromDisk={loaded.fromDisk}>
+      {children}
+    </LoadedConversationProvider>
+  )
+}
+
+const SAVE_DEBOUNCE_MS = 400
+
+function LoadedConversationProvider({
+  initial,
+  fromDisk,
+  children,
+}: {
+  initial: ConversationState
+  fromDisk: boolean
+  children: ReactNode
+}) {
+  const [state, dispatch] = useReducer(reducer, initial)
+
+  // Empty "New chat" sessions left behind in earlier visits
+  useEffect(() => {
+    dispatch({ type: 'PRUNE_EMPTY_SESSIONS' })
+  }, [])
+
+  // ── Persistence: debounced, writes only changed records, one save at a time ──
+  const latest = useRef(state)
+  const saved = useRef<ConversationState | null>(fromDisk ? initial : null)
+  const queue = useRef<Promise<void>>(Promise.resolve())
+  latest.current = state
+
+  const flush = useCallback(() => {
+    const next = latest.current
+    if (saved.current === next) return
+    const prev = saved.current
+    saved.current = next
+    queue.current = queue.current
+      .then(() => saveDiff(prev, next))
+      .catch((err) => {
+        console.error('Could not save conversations', err)
+        saved.current = null // next save rewrites everything
+      })
+  }, [])
+
+  useEffect(() => {
+    const timer = setTimeout(flush, SAVE_DEBOUNCE_MS)
+    return () => clearTimeout(timer)
+  }, [state, flush])
+
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+    document.addEventListener('visibilitychange', onHide)
+    window.addEventListener('pagehide', flush)
+    return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', flush)
+    }
+  }, [flush])
 
   const activeThread = state.threads[state.activeThreadId]!
+  const activeSession = state.sessions.find((s) => s.id === state.activeSessionId)
 
   const setActiveThread = useCallback((threadId: string) => {
     dispatch({ type: 'SET_ACTIVE_THREAD', threadId })
   }, [])
 
-  const addUserMessage = useCallback((threadId: string, content: string): Message => {
+  const addUserMessage = useCallback((threadId: string, content: string, passage?: string): Message => {
     const message: Message = {
       id: uuid(),
       role: 'user',
       content,
+      ...(passage ? { passage } : {}),
       forks: [],
       suggestions: [],
     }
@@ -462,7 +587,7 @@ export function ConversationProvider({ children }: { children: ReactNode }) {
 
       // Return inherited messages so the caller can use them immediately
       // (before state re-render makes the new thread available via state.threads)
-      return { forkMarkId, newThreadId, inheritedMessages }
+      return { forkMarkId, newThreadId, parentThreadId: trueParentThreadId, inheritedMessages }
     },
     [state.threads],
   )
@@ -485,23 +610,84 @@ export function ConversationProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const newSession = useCallback(() => {
+    // Reuse an untouched session rather than stacking up empty ones
+    const empty = state.sessions.find((s) => isEmptySession(s, state.threads))
+    if (empty) {
+      dispatch({ type: 'SET_ACTIVE_THREAD', threadId: empty.rootThreadId })
+      return
+    }
     const { session, rootThread } = createSessionAndRoot()
     dispatch({ type: 'NEW_SESSION', session, rootThread })
+  }, [state.sessions, state.threads])
+
+  const openSession = useCallback(
+    (sessionId: string) => {
+      const session = state.sessions.find((s) => s.id === sessionId)
+      if (!session) return
+      const target =
+        session.lastThreadId && state.threads[session.lastThreadId] ? session.lastThreadId : session.rootThreadId
+      dispatch({ type: 'SET_ACTIVE_THREAD', threadId: target })
+    },
+    [state.sessions, state.threads],
+  )
+
+  const renameSession = useCallback(
+    (sessionId: string, title: string) => {
+      const session = state.sessions.find((s) => s.id === sessionId)
+      if (session && title.trim()) dispatch({ type: 'SET_THREAD_TITLE', threadId: session.rootThreadId, title: title.trim() })
+    },
+    [state.sessions],
+  )
+
+  const setSessionMode = useCallback((sessionId: string, mode: ResponseMode) => {
+    dispatch({ type: 'SET_SESSION_MODE', sessionId, mode })
   }, [])
 
-  const deleteThread = useCallback((threadId: string) => {
-    dispatch({ type: 'DELETE_THREAD', threadId })
+  const restore = useCallback((snapshot: DeletedSnapshot) => {
+    dispatch({ type: 'RESTORE', snapshot })
   }, [])
 
-  const deleteSession = useCallback((sessionId: string) => {
-    dispatch({ type: 'DELETE_SESSION', sessionId })
-  }, [])
+  const deleteThread = useCallback(
+    (threadId: string): DeletedSnapshot | null => {
+      const thread = state.threads[threadId]
+      if (!thread || thread.parentThreadId === null) return null
+      const ids = getDescendantIds(threadId, state.threads)
+      const parent = state.threads[thread.parentThreadId]
+      const parentMessage = parent?.messages.find((m) => m.id === thread.parentMessageId)
+      const mark = parentMessage?.forks.find((f) => f.id === thread.parentForkMarkId)
+      dispatch({ type: 'DELETE_THREAD', threadId })
+      return {
+        label: 'Fork deleted',
+        sessions: [],
+        threads: [...ids].map((id) => state.threads[id]).filter(Boolean),
+        forkMark: mark && parentMessage ? { parentThreadId: parent.id, messageId: parentMessage.id, mark } : undefined,
+        activeThreadId: state.activeThreadId,
+      }
+    },
+    [state.threads, state.activeThreadId],
+  )
+
+  const deleteSession = useCallback(
+    (sessionId: string): DeletedSnapshot | null => {
+      const session = state.sessions.find((s) => s.id === sessionId)
+      if (!session) return null
+      dispatch({ type: 'DELETE_SESSION', sessionId })
+      return {
+        label: 'Conversation deleted',
+        sessions: [session],
+        threads: Object.values(state.threads).filter((t) => t.sessionId === sessionId),
+        activeThreadId: state.activeThreadId,
+      }
+    },
+    [state.sessions, state.threads, state.activeThreadId],
+  )
 
   return (
     <ConversationContext.Provider
       value={{
         state,
         activeThread,
+        activeSession,
         setActiveThread,
         addUserMessage,
         addAssistantMessage,
@@ -512,6 +698,10 @@ export function ConversationProvider({ children }: { children: ReactNode }) {
         getThreadPath,
         setThreadTitle,
         newSession,
+        openSession,
+        renameSession,
+        restore,
+        setSessionMode,
         deleteThread,
         deleteSession,
       }}
